@@ -1,0 +1,69 @@
+{
+  "manifestVersion": 2,
+  "id": "quota-fleet",
+  "name": "Quota Fleet",
+  "version": "0.1.0",
+  "description": "Live AI subscription quota, model & reasoning-effort monitor + orchestrator policy panel.",
+  "author": {
+    "name": "joanna910225",
+    "url": "https://github.com/joanna910225"
+  },
+  "repository": "https://github.com/joanna910225/quota-fleet",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "quota-fleet",
+        "title": "Quota Fleet",
+        "icon": "gauge",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "fleet-pill",
+        "text": "Quota Fleet",
+        "icon": "zap",
+        "tone": "neutral",
+        "tooltip": "Live AI subscription quota & model monitor — click to open panel",
+        "command": "quota-fleet.open"
+      }
+    ],
+    "commands": [
+      {
+        "id": "quota-fleet.open",
+        "title": "Quota Fleet: Open Quota & Model Monitor"
+      },
+      {
+        "id": "quota-fleet.refresh",
+        "title": "Quota Fleet: Refresh Live Quotas"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "quota-fleet.open",
+        "key": "Mod+Shift+Y"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "agent:read"
+    }
+  ]
+}

@@ -1,0 +1,105 @@
+{
+  "version": 1,
+  "orcaNativeProviders": [
+    {
+      "id": "codex",
+      "name": "GPT · Codex",
+      "shortLabel": "GPT",
+      "rateLimitKey": "codex",
+      "modelDiscovery": "codex-cache",
+      "fallbackEfforts": ["low", "medium", "high", "xhigh", "max", "ultra"]
+    },
+    {
+      "id": "antigravity",
+      "name": "Gemini · Antigravity",
+      "shortLabel": "AGY",
+      "rateLimitKey": null,
+      "modelDiscovery": "agy-cli",
+      "fallbackEfforts": ["low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "id": "claude",
+      "name": "Claude Code",
+      "shortLabel": "Claude",
+      "rateLimitKey": "claude",
+      "modelDiscovery": "claude-default",
+      "fallbackEfforts": ["low", "medium", "high", "xhigh"]
+    },
+    {
+      "id": "cursor",
+      "name": "Cursor",
+      "shortLabel": "Cursor",
+      "rateLimitKey": "cursor",
+      "modelDiscovery": "generic",
+      "fallbackEfforts": ["low", "medium", "high"]
+    },
+    {
+      "id": "opencode",
+      "name": "OpenCode",
+      "shortLabel": "OC",
+      "rateLimitKey": "opencodeGo",
+      "modelDiscovery": "generic",
+      "fallbackEfforts": []
+    },
+    {
+      "id": "kimi",
+      "name": "Kimi Code",
+      "shortLabel": "Kimi",
+      "rateLimitKey": "kimi",
+      "modelDiscovery": "generic",
+      "fallbackEfforts": ["low", "medium", "high"]
+    },
+    {
+      "id": "minimax",
+      "name": "MiniMax",
+      "shortLabel": "MiniMax",
+      "rateLimitKey": "minimax",
+      "modelDiscovery": "generic",
+      "fallbackEfforts": ["low", "medium", "high"]
+    },
+    {
+      "id": "grok",
+      "name": "Grok",
+      "shortLabel": "Grok",
+      "rateLimitKey": "grok",
+      "modelDiscovery": "generic",
+      "fallbackEfforts": ["low", "medium", "high"]
+    },
+    {
+      "id": "zcode",
+      "name": "ZCode",
+      "shortLabel": "ZCode",
+      "rateLimitKey": "zcode",
+      "modelDiscovery": "generic",
+      "fallbackEfforts": []
+    }
+  ],
+  "customCliProviders": [
+    {
+      "id": "command-code",
+      "name": "Command Code (cmd)",
+      "shortLabel": "CMD",
+      "binary": "cmd",
+      "authCheckCmd": ["cmd", "status"],
+      "authSuccessPattern": "Authentication verified",
+      "defaultModelCmd": ["cmd", "config", "get", "model"],
+      "listModelsCmd": ["cmd", "--list-models"],
+      "efforts": ["off", "low", "high", "max"],
+      "budgetNote": "Open-source / Flash pool recommended; commercial mirrors consume higher credits.",
+      "preferredPrefixes": [
+        "deepseek/",
+        "qwen/",
+        "zai-org/",
+        "z-ai/",
+        "moonshotai/",
+        "minimax",
+        "xiaomi/",
+        "stepfun/",
+        "mistral/",
+        "nvidia/",
+        "recursive/",
+        "stealth/"
+      ]
+    }
+  ]
+}

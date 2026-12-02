@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "reserveFloorPercent": 20,
+  "throttleWarnUsedPercent": 50,
+  "nearResetMinutes": 30,
+  "disabledProviders": [],
+  "notes": {
+    "command-code": "Prefer open-source / Flash models (e.g. deepseek) with --effort high; avoid duplicate commercial mirrors."
+  }
+}
