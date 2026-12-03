@@ -1,30 +1,189 @@
 # Quota Fleet (`quota-fleet`)
 
-Minimalist live AI subscription quota, model, and reasoning-effort monitor **for Orca** + shared **`quota-aware-orchestrator` global agent skill**.
+**Zero-token live AI subscription quota, model, and reasoning-effort monitor for [Orca](https://stably.ai) + shared `quota-aware-orchestrator` agent skill.**
 
-## Features
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Orca Plugin API](https://img.shields.io/badge/Orca_Plugin-v2-16a34a.svg)](orca-plugin.json)
 
-1. **Zero-Token Live Quota Status Bar Pill (`fleet-pill`)**:
-   - Displays real-time tightest remaining window percentages across active harnesses (e.g. `GPT 82% · AGY 95% · OC2 90%`).
-   - Queries **Orca native rate limits** (`orca account list --json`), **Antigravity dual-pool quotas** (`agy usage --json` — tracking *Gemini Models* and *Claude/3P Models* 5h & weekly pools independently), and **OpenCode 2 · CommandCode plan & window quotas** (zero-token `/usage` telemetry + `opencode-cmd-provider` per-model catalog).
-   - Refreshes automatically when an Orca agent finishes a turn (`agent.status.changed`) and every 3 minutes in the background.
-   - Click the status bar item (or press `Cmd+Shift+Y`) to open the **Quota Fleet** sidebar panel.
+---
 
-2. **Ultra-Compact Sidebar Panel (Percentages + Clickable Model/Effort Rows)**:
-   - **1–2 compact lines per harness**: inline window percentages & reset times with zero progress-bar bloat, plus a quick `On` orchestration switch.
-   - **Single-line clickable models + single-line efforts**: click any model chip on the horizontal `models:` row to inspect its exact supported reasoning `efforts:` (`*` marks default effort) right below.
-   - **Gear drawer (`⚙`)**: tucked-away watermark sliders (`Reserve Floor %`, `Amber Throttle %`, `Harvest Minutes`) and custom CLI registration.
+## Why Quota Fleet?
 
-3. **Shared `quota-aware-orchestrator` Global Skill (`skill/`)**:
-   - Agents invoke `python3 skill/scripts/probe-fleet.py --quick --markdown` before planning complex tasks to route across **Antigravity** (`--agent antigravity`), **OpenCode 2 · CMD** (`--agent opencode2`, switchable via `--set-opencode-model "model#effort"`), and scarce-protected **Codex** (`--agent codex`).
+When orchestrating multi-agent workflows across **Codex (GPT)**, **Antigravity (Gemini + Claude 5.5)**, and **OpenCode 2 (CommandCode / DeepSeek / Qwen)**, two failure modes happen constantly:
+1. **Blind quota exhaustion**: An orchestrator burns through a scarce weekly or 5-hour window (leaving zero headroom for interactive chat) or wastes expiring session quota right before a reset.
+2. **Hardcoded, stale model names**: Static prompts hardcode yesterday's model IDs or unsupported `--effort` flags.
 
-## Development & Validation
+**Quota Fleet** solves both with **zero model tokens consumed**:
+- **In Orca's UI**: A live status-bar pill (`GPT 63% · AGY 82% · OC2 90%`) and a compact, bar-free sidebar panel (`Cmd+Shift+Y`) showing exact remaining percentages, reset times, clickable single-line model lists, and per-model supported reasoning efforts.
+- **In Agent Workflows**: A shared `probe-fleet.py` engine and `quota-aware-orchestrator` skill that agents run before planning complex tasks and between orchestration waves to route, step down, harvest near-reset windows, or trip 429 cooldowns automatically.
+
+> **中文速览**：Quota Fleet 是专为 Orca 打造的 **0 Token 实时订阅额度监控插件 + 多智能体动态编排技能（Skill）**。支持在状态栏与极简侧边栏（`⌘⇧Y`，无冗余进度条、单行点击模型联动显示对应 `efforts`）实时查看 **GPT (Codex)**、**Gemini / Claude (Antigravity 双独立子池)** 与 **OpenCode 2 (CommandCode GOAT 订阅)** 的剩余百分比与重置时间，并让协调器 Agent 在每次派活前自动按实时余量与惜用策略选型。
+
+---
+
+## Minimalist UI Preview
+
+**Status Bar Pill (`fleet-pill`)**:
+```text
+⚡ GPT 63% · AGY 82% · OC2 90%
+```
+
+**Sidebar Panel (`Cmd+Shift+Y` / `Ctrl+Shift+Y`)** — *bar-free 1–2 line percentages + clickable inline models & dynamic efforts*:
+```text
+Quota Fleet  9s ago                                      ↻   🔍   ⚙
+┌──────────────────────────────────────────────────────────────────┐
+│ GPT · Codex  team · ×2                                   On [●] │
+│ 5h 63% (3:07 PM) · Wk 76% (Wed)                                 │
+│ models: [gpt-6-astra] · gpt-6.2-sol · gpt-6.2-astra             │
+│ efforts: low* · medium · high · xhigh · max · ultra             │
+└──────────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────┐
+│ Gemini · Antigravity  AGY 1.5.22                         On [●] │
+│ Gem: 5h 82% (15:05) · Wk 95% (Dec 10)                           │
+│ 3P:  5h 92% (15:30) · Wk 96% (Dec 10)                           │
+│ models: [g4-neon] · g4-carbon · g4-hydrogen  ▸1/2               │
+│ efforts: low · medium · high* · xhigh                           │
+└──────────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────┐
+│ OpenCode 2 · CMD  GOAT +$4.10                            On [●] │
+│ 5h 98% (2h16m) · Wk 99% (6d) · Mo 90% (8d)                      │
+│ models: [ds-v4.1-flash] · Qwen3.8-Flash · Qwen3.8-Omni  ▸1/18   │
+│ efforts: low · high* · max                                      │
+└──────────────────────────────────────────────────────────────────┘
+```
+- Click any inline model name to inspect its exact supported `efforts:` (`*` marks the default effort); click `▸1/N` to cycle pages when a provider exposes many models.
+- Click `⚙` to adjust watermark sliders (`Reserve Floor %`, `Amber Throttle %`, `Harvest Window`) or register custom standalone CLIs.
+
+---
+
+## Supported Channels & Zero-Token Telemetry
+
+| Channel | Orca Harness | Zero-Token Quota Source | Model & Effort Discovery | Default Routing Role |
+| :--- | :--- | :--- | :--- | :--- |
+| **GPT · Codex** (`codex`) | `--agent codex` | `orca account list --json` (`5h`, `Weekly`, reset credits) | `~/.codex/models_cache.json` | **Scarce Judge Pool**: Protected for concise `Approve/Reject` tie-breakers or `HARVEST_SOON` (`<=30m` to reset) |
+| **Gemini · Antigravity** (`antigravity`) | `--agent antigravity` | `agy usage --json` (**Dual independent pools**: *Gemini* vs *Claude/3P* 5h & weekly) | `agy models` (tab-delimited family aggregation) | **Primary Pool A**: Full orchestration, coding & cross-family review (routes to `Claude/3P` sub-pool if `Gemini` runs low) |
+| **OpenCode 2 · CMD** (`opencode2`) | `--agent opencode2` | Non-interactive PTY `/usage` (`GOAT/Pro Monthly`, `5h`, `Weekly`, `Extra Credits`, 2m cache) | `opencode-cmd-provider` catalog (`models.json` per-model efforts & costs) | **Primary Pool B**: High-throughput open-source / Flash execution (`deepseek-v4.1-flash#high`, `deepseek-v4-pro#high`, `Qwen4-Max#xhigh`) |
+| **Other Native Providers** (`claude`, `opencode`, `kimi`, `minimax`, `grok`, `zcode`, `muse`) | Native Orca agents | `orca account list --json` | Provider config / fallback efforts | Auto-activated upon sign-in; hidden under *Signed Out* when inactive |
+| **Custom Standalone CLIs** | User CLI | Optional; runs as `UNMETERED` (`✓`) when enabled by toggle | Custom `listModelsCmd` | User-defined via `⚙ -> Add Custom CLI` |
+
+---
+
+## Architecture & Watermark Routing
+
+```mermaid
+flowchart LR
+  subgraph Probes["Zero-Token Local Probes"]
+    O["orca account list --json"]
+    A["agy usage --json & agy models"]
+    C["opencode2 auth + cmd /usage + models.json"]
+  end
+
+  Probes --> P["skill/scripts/probe-fleet.py"]
+  U["~/.config/quota-fleet/user-policy.json"] --> P
+  P --> S["~/.cache/quota-fleet/fleet-state.json"]
+
+  S --> W["Orca Plugin Worker & Panel (Cmd+Shift+Y)"]
+  S --> K["Global Agent Skill (quota-aware-orchestrator)"]
+
+  K --> G1["GREEN / UNMETERED: Normal role routing"]
+  K --> G2["HARVEST_SOON (<=30m): Prioritize expiring headroom"]
+  K --> G3["AMBER_THROTTLE: Healthy sub-pool or Judge-only"]
+  K --> G4["RED_RESERVED / Cooldown: Hard stop & reroute"]
+```
+
+### Watermark States
+- **`GREEN`**: Remaining quota is comfortably above warning thresholds.
+- **`HARVEST_SOON`**: Window resets within `nearResetMinutes` (default `30m`) and still has usable headroom above the reserve floor — prioritize heavy reasoning before it expires.
+- **`AMBER_THROTTLE`**: Usage reached `throttleWarnUsedPercent` (default `50%` used), **or** one sub-pool of a multi-pool provider (e.g. Antigravity *Gemini*) hit reserve while another sub-pool (*Claude/3P*) remains healthy.
+- **`RED_RESERVED`**: Usage hit `100 - reserveFloorPercent` (default `20%` left untouched for interactive chat) across all pools, or a 429 circuit-breaker cooldown (`--trip`) is active. Excluded from automatic dispatch.
+- **`UNKNOWN_QUOTA`**: A metered channel's telemetry probe failed or timed out. Conservatively excluded from automatic dispatch until refreshed.
+- **`UNMETERED`**: An authenticated custom CLI without a `%` telemetry endpoint, explicitly enabled by the user's channel toggle.
+
+---
+
+## Installation
+
+### 1. Install the Orca Plugin
+
+**Option A — Install directly from GitHub:**
+```sh
+orca plugin install joanna910225/quota-fleet
+```
+*(Because Quota Fleet runs a local background worker to execute CLI probes, Orca will print a permission summary and an `--approve <fingerprint>` command on first install — re-run that command to approve and start the plugin.)*
+
+**Option B — Local clone for development:**
+```sh
+git clone https://github.com/joanna910225/quota-fleet.git
+cd quota-fleet
+orca plugin dev load .
+```
+
+Press **`Cmd+Shift+Y`** (macOS) or **`Ctrl+Shift+Y`** (Windows/Linux), or click the ⚡ status-bar pill, to open the panel.
+
+### 2. Enable the Global `quota-aware-orchestrator` Skill
+
+Link `skill/` into your agent skill directories so **Codex**, **Claude Code**, **Antigravity**, and **OpenCode** share the exact same live probe engine and policy sliders:
+
+```sh
+mkdir -p ~/.agents/skills ~/.gemini/config/skills
+ln -sfn "$(pwd)/skill" ~/.agents/skills/quota-aware-orchestrator
+ln -sfn ~/.agents/skills/quota-aware-orchestrator ~/.gemini/config/skills/quota-aware-orchestrator
+```
+
+*(Optional)* Add the Pre-Task Gate rule to `~/.gemini/config/GEMINI.md`, `~/.codex/AGENTS.md`, or `~/.claude/CLAUDE.md`:
+
+```markdown
+## Pre-Task Quota-Aware Workflow Gate
+- Before executing any complex multi-step engineering plan or multi-agent orchestration, read and follow `~/.agents/skills/quota-aware-orchestrator/SKILL.md`.
+- Run `python3 ~/.agents/skills/quota-aware-orchestrator/scripts/probe-fleet.py --quick --markdown` first to inspect live active channels, remaining window quotas, latest models, and supported reasoning efforts; present the workflow plan and wait for user approval before launching workers.
+- Re-check `probe-fleet.py --quick --json` between orchestration waves and reroute dynamically if a channel enters `AMBER_THROTTLE` or `RED_RESERVED`.
+```
+
+---
+
+## CLI Reference (`probe-fleet.py`)
+
+Requires Python 3.9+ (standard library only, zero `pip` dependencies):
+
+```sh
+# Fast pre-task Markdown table (uses 30m model cache + 2m PTY usage cache)
+python3 skill/scripts/probe-fleet.py --quick --markdown
+
+# Force immediate live refresh of all CLI usage windows (JSON output)
+python3 skill/scripts/probe-fleet.py --refresh-usage --json
+
+# Force re-scanning all CLI model catalogs
+python3 skill/scripts/probe-fleet.py --force-models --markdown
+
+# Hot-switch OpenCode 2's active model + reasoning effort (~/.config/opencode/opencode.jsonc + reload)
+python3 skill/scripts/probe-fleet.py --set-opencode-model "deepseek/deepseek-v4-pro#high" --quick --json
+
+# Trip or clear a temporary 429 rate-limit circuit breaker
+python3 skill/scripts/probe-fleet.py --trip opencode2 --trip-minutes 30 --trip-reason "429 usage limit" --quick --json
+python3 skill/scripts/probe-fleet.py --clear-trip opencode2 --quick --json
+```
+
+---
+
+## Privacy & Configuration
+
+- **Zero secret harvesting**: Quota Fleet invokes official CLI surfaces (`orca account list`, `agy usage --json`, `opencode2 auth list`, `cmd` `/usage`) under your local user account and never reads, logs, or transmits API keys or tokens.
+- **Out-of-repo state**:
+  - User policy & custom CLI definitions: `~/.config/quota-fleet/user-policy.json`, `~/.config/quota-fleet/user-providers.json`
+  - Live state & model caches: `~/.cache/quota-fleet/`
+
+---
+
+## Development & Verification
 
 ```sh
 orca plugin validate . --json
 orca plugin check . --json
-orca plugin test . --json
+orca plugin test .
 python3 -m unittest skill/scripts/test_probe_fleet.py
 npm exec --yes --package typescript -- tsc -p . --noEmit
-orca plugin dev load . --json
 ```
+
+## License
+
+[MIT](LICENSE)
