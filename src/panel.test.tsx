@@ -100,24 +100,26 @@ const compactFleet: FleetState = {
   ]
 }
 
-test('renders compact percentage lines without progress bars and switches efforts on model click', async () => {
+test('renders inline small-text models without scrollbars or bars and switches efforts on click', async () => {
   const host = mockHost({ requests: { 'fleet.get': () => compactFleet } })
   const view = await mount(panel, { host })
   const initialTree = JSON.stringify(view.tree())
   assert.equal(initialTree.includes('"type":"Progress"'), false)
-  assert.ok(initialTree.includes('5h 100% (in 4h 47m) · Mo 90% (in 9 days)'))
-  assert.ok(initialTree.includes('No Telemetry'))
-  assert.ok(initialTree.includes('efforts (deepseek-v4.1-flash): low · high* · max'))
+  assert.equal(initialTree.includes('"scroll":"x"'), false)
+  assert.ok(initialTree.includes('5h 100% (4h47m) · Mo 90% (9d)'))
+  assert.ok(initialTree.includes('[ds-v4.1-flash]'))
+  assert.ok(initialTree.includes('efforts: low · high* · max'))
 
   await view.press({ text: 'Qwen4-Max' })
   const updatedTree = JSON.stringify(view.tree())
-  assert.ok(updatedTree.includes('efforts (Qwen4-Max): low · high* · xhigh'))
+  assert.ok(updatedTree.includes('[Qwen4-Max]'))
+  assert.ok(updatedTree.includes('efforts: low · high* · xhigh'))
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
   await view.unmount()
 })
 
-test('renders cooldown clear button for tripped channels and clears on press', async () => {
+test('renders cooldown clear link for tripped channels and clears on press', async () => {
   const clearedIds: string[] = []
   const trippedFleet: FleetState = {
     ...compactFleet,
@@ -144,7 +146,7 @@ test('renders cooldown clear button for tripped channels and clears on press', a
   })
   const view = await mount(panel, { host })
   assert.ok(JSON.stringify(view.tree()).includes('Cooldown'))
-  await view.press({ text: 'Clear Cooldown' })
+  await view.press({ text: 'Clear' })
   assert.deepEqual(clearedIds, ['agy'])
   assert.equal(JSON.stringify(view.tree()).includes('Cooldown'), false)
   await view.unmount()

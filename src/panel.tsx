@@ -7,6 +7,7 @@ import {
   EmptyState,
   IconButton,
   Input,
+  Link,
   plugin,
   read,
   RelativeTime,
@@ -19,14 +20,18 @@ import {
   Switch,
   Text,
   update,
+  type OrcaNode,
   type PanelContext
 } from 'orca'
 import type { ChannelState, FleetState, ModelSpec, QuotaWindow } from './protocol'
+
+const MODELS_PER_PAGE = 3
 
 const fleet = atom<FleetState | null>(null)
 const busy = atom(false)
 const showSettings = atom('showSettings', false)
 const selectedModelByChannel = atom<Record<string, string>>('selectedModelByChannel', {}, { persist: 'plugin' })
+const modelPageByChannel = atom<Record<string, number>>('modelPageByChannel', {})
 const errorBanner = atom<string | null>(null)
 
 // Optional Custom CLI form atoms (inside Settings drawer)
@@ -40,44 +45,115 @@ const cliModelsCmd = atom('cliModelsCmd', '')
 const cliEfforts = atom('cliEfforts', 'low, high, max')
 const cliNote = atom('cliNote', '')
 
+function compactReset(raw: string): string {
+  const s = raw.trim()
+  if (!s) return ''
+  // "Wed 3:29 PM" -> "Wed"
+  const dow = s.match(/^(Mon|Tue|Wed|Thu|Fri|Sat|Sun)\b/i)
+  if (dow) return dow[1]
+  // "Dec 10 10:05" -> "Dec 10"
+  const monthDay = s.match(/^([A-Z][a-z]{2}\s+\d{1,2})\b/)
+  if (monthDay) return monthDay[1]
+  // "in 6d 3h" -> "6d", "in 8 days" -> "8d", "in 2h 55m" -> "2h55m"
+  if (/^in\s+/i.test(s)) {
+    const body = s.replace(/^in\s+/i, '').trim()
+    const daysMatch = body.match(/^(\d+)\s*(?:days?|d)\b/i)
+    if (daysMatch && Number(daysMatch[1]) >= 2) return `${daysMatch[1]}d`
+    return body
+      .replace(/\s*days?\b/gi, 'd')
+      .replace(/\s*hours?\b/gi, 'h')
+      .replace(/\s*minutes?\b/gi, 'm')
+      .replace(/\s+/g, '')
+  }
+  return s
+}
+
 function shortWindowLabel(raw: string): string {
   return raw
     .replace(/^5h (Session|Window)$/i, '5h')
     .replace(/^Weekly$/i, 'Wk')
     .replace(/^Monthly( Plan)?$/i, 'Mo')
-    .replace(/^Gemini 5h$/i, 'Gem 5h')
-    .replace(/^Gemini Weekly$/i, 'Gem Wk')
-    .replace(/^Claude\/3P 5h$/i, '3P 5h')
-    .replace(/^Claude\/3P Weekly$/i, '3P Wk')
+    .replace(/^Gemini 5h$/i, '5h')
+    .replace(/^Gemini Weekly$/i, 'Wk')
+    .replace(/^Claude\/3P 5h$/i, '5h')
+    .replace(/^Claude\/3P Weekly$/i, 'Wk')
 }
 
-function formatOneWindow(w: QuotaWindow): string {
+function formatWin(w: QuotaWindow): string {
   const lbl = shortWindowLabel(w.label)
-  const rst = w.resetDescription ? ` (${w.resetDescription})` : ''
-  return `${lbl} ${w.remainingPercent}%${rst}`
+  const rst = compactReset(w.resetDescription)
+  return `${lbl} ${w.remainingPercent}%${rst ? ` (${rst})` : ''}`
 }
 
-function formatCompactQuotas(ch: ChannelState): string {
-  if (ch.windows.length > 0) {
-    const parts = ch.windows.map(formatOneWindow)
-    if (ch.resetCredits > 0) {
-      parts.push(`Reset ×${ch.resetCredits}`)
-    }
-    return parts.join(' · ')
+function formatQuotaLines(ch: ChannelState): string[] {
+  if (ch.windows.length === 0) {
+    if (ch.watermark === 'UNMETERED') return ['Ready (no % API)']
+    if (ch.watermark === 'DISABLED') return ['Paused']
+    return ['Quota telemetry unavailable — excluded']
   }
-  if (ch.watermark === 'UNMETERED') return 'Ready (no % telemetry)'
-  if (ch.watermark === 'DISABLED') return 'Paused'
-  return 'Quota telemetry unavailable — excluded'
+
+  const gemWins = ch.windows.filter((w) => w.pool === 'gemini')
+  const threePWins = ch.windows.filter((w) => w.pool === '3p')
+  if (gemWins.length > 0 && threePWins.length > 0) {
+    return [
+      `Gem: ${gemWins.map(formatWin).join(' · ')}`,
+      `3P: ${threePWins.map(formatWin).join(' · ')}`
+    ]
+  }
+
+  return [ch.windows.map(formatWin).join(' · ')]
 }
 
-function shortModelName(fullId: string): string {
-  const stripped = fullId.replace(/^commandcode\//, '')
-  const slashIdx = stripped.indexOf('/')
-  return slashIdx >= 0 ? stripped.slice(slashIdx + 1) : stripped
+function compactPlanMeta(ch: ChannelState): string {
+  const parts: string[] = []
+  if (ch.planType) {
+    const cleaned = ch.planType
+      .replace(/\bPlan\s*·\s*/i, '')
+      .replace(/\bPlan\b/i, '')
+      .replace(/^AGY\s+CLI$/i, '')
+      .trim()
+    if (cleaned) parts.push(cleaned)
+  }
+  if (ch.resetCredits > 0) {
+    parts.push(`×${ch.resetCredits}`)
+  }
+  return parts.join(' · ')
+}
+
+function tinyModelName(channelId: string, fullId: string): string {
+  let name = fullId.replace(/^commandcode\//, '')
+  const slashIdx = name.indexOf('/')
+  if (slashIdx >= 0) name = name.slice(slashIdx + 1)
+
+  if (channelId === 'antigravity') {
+    return name
+      .replace(/^gemini-(\d+)-/, 'g$1-')
+      .replace(/^gemini-pro-orchestrator-?/, 'orch-')
+      .replace(/-$/, '')
+      .replace(/^claude-/, '')
+      .replace(/-5-5$/, '-5.5')
+  }
+  if (channelId === 'opencode2') {
+    return name
+      .replace(/^deepseek-/, 'ds-')
+      .replace(/-preview$/, '')
+  }
+  if (channelId === 'cursor' && name === 'cursor-default') {
+    return 'default'
+  }
+  return name
 }
 
 function selectModelForChannel(channelId: string, modelId: string): void {
   update(selectedModelByChannel, (prev) => ({ ...prev, [channelId]: modelId }))
+}
+
+function stepModelPage(channelId: string, totalPages: number, delta: number): void {
+  update(modelPageByChannel, (prev) => {
+    const cur = prev[channelId] ?? 0
+    const next = (((cur + delta) % totalPages) + totalPages) % totalPages
+    return { ...prev, [channelId]: next }
+  })
 }
 
 function resolveSelectedModel(ch: ChannelState, selectedMap: Record<string, string>): ModelSpec | null {
@@ -199,14 +275,12 @@ function renderHarnessRow(
   ch: ChannelState,
   policyEnabled: boolean,
   isTripped: boolean,
-  selectedMap: Record<string, string>
+  selectedMap: Record<string, string>,
+  pageMap: Record<string, number>
 ) {
   const activeModel = resolveSelectedModel(ch, selectedMap)
-  const topSlice = ch.models.slice(0, 16)
-  const displayModels =
-    activeModel && !topSlice.some((m) => m.id === activeModel.id)
-      ? [activeModel, ...topSlice.slice(0, 15)]
-      : topSlice
+  const quotaLines = formatQuotaLines(ch)
+  const planMeta = compactPlanMeta(ch)
   const quotaTone =
     ch.watermark === 'RED_RESERVED'
       ? 'danger'
@@ -214,74 +288,89 @@ function renderHarnessRow(
         ? 'warning'
         : undefined
 
+  const totalModels = ch.models.length
+  const totalPages = Math.max(1, Math.ceil(totalModels / MODELS_PER_PAGE))
+  const defaultPage = activeModel
+    ? Math.max(0, Math.floor(ch.models.findIndex((m) => m.id === activeModel.id) / MODELS_PER_PAGE))
+    : 0
+  const pageIdx = Math.min(totalPages - 1, pageMap[ch.id] ?? defaultPage)
+  const pageModels = ch.models.slice(pageIdx * MODELS_PER_PAGE, (pageIdx + 1) * MODELS_PER_PAGE)
+
   return (
-    <Box key={ch.id} padding="xs" border radius="sm" gap="xs">
+    <Box key={ch.id} padding="xs" border radius="sm" gap="none">
       <Row justify="between" align="center">
-        <Row gap="xs" align="center" wrap>
-          <Text size="xs" weight="semibold">
+        <Row gap="xs" align="center">
+          <Text size="xs" weight="semibold" truncate>
             {ch.name}
           </Text>
-          {ch.planType ? (
-            <Text size="xs" muted>
-              {ch.planType}
+          {planMeta ? (
+            <Text size="xs" muted truncate>
+              {planMeta}
             </Text>
           ) : null}
           {isTripped ? (
             <Badge tone="danger">Cooldown</Badge>
           ) : ch.watermark === 'UNKNOWN_QUOTA' ? (
-            <Badge tone="warning">No Telemetry</Badge>
+            <Badge tone="warning">No API</Badge>
           ) : ch.watermark === 'RED_RESERVED' ? (
             <Badge tone="danger">Reserve</Badge>
           ) : ch.watermark === 'AMBER_THROTTLE' ? (
             <Badge tone="warning">Throttle</Badge>
           ) : ch.watermark === 'HARVEST_SOON' ? (
             <Badge tone="accent">Harvest</Badge>
-          ) : !policyEnabled ? (
-            <Badge tone="neutral">Off</Badge>
           ) : null}
           {isTripped ? (
-            <Button size="xs" variant="outline" onPress={() => void handleClearTrip(ch.id)}>
-              Clear Cooldown
-            </Button>
+            <Link onPress={() => void handleClearTrip(ch.id)}>Clear</Link>
           ) : null}
         </Row>
-        <Switch label="On" checked={policyEnabled} onChange={(checked) => void handleToggle(ch.id, checked)} />
+        <Switch
+          label={policyEnabled ? 'On' : 'Off'}
+          checked={policyEnabled}
+          onChange={(checked) => void handleToggle(ch.id, checked)}
+        />
       </Row>
 
-      <Text size="xs" tone={quotaTone} muted={!policyEnabled}>
-        {formatCompactQuotas(ch)}
-      </Text>
+      {quotaLines.map((line, i) => (
+        <Text key={i} size="xs" tone={quotaTone} muted={!policyEnabled} truncate>
+          {line}
+        </Text>
+      ))}
 
-      {displayModels.length > 0 && activeModel ? (
-        <Stack gap="none">
-          <Box direction="row" scroll="x" gap="xs" align="center">
-            <Text size="xs" muted>
-              models:
-            </Text>
-            {displayModels.map((m) => {
-              const selected = m.id === activeModel.id
-              return (
-                <Button
-                  key={m.id}
-                  size="xs"
-                  variant={selected ? 'outline' : 'ghost'}
-                  tone={selected ? 'accent' : 'neutral'}
-                  tooltip={m.description ? `${m.id} — ${m.description}` : m.id}
-                  onPress={() => selectModelForChannel(ch.id, m.id)}
-                >
-                  {shortModelName(m.id)}
-                </Button>
+      {pageModels.length > 0 && activeModel ? (
+        <>
+          <Text size="xs" muted truncate>
+            {'models: '}
+            {pageModels.flatMap((m, idx): OrcaNode[] => {
+              const isSelected = m.id === activeModel.id
+              const label = tinyModelName(ch.id, m.id)
+              const node = isSelected ? (
+                <Text key={m.id} size="xs" weight="semibold" tone="accent">
+                  {`[${label}]`}
+                </Text>
+              ) : (
+                <Link key={m.id} onPress={() => selectModelForChannel(ch.id, m.id)}>
+                  {label}
+                </Link>
               )
+              return idx > 0 ? [' · ', node] : [node]
             })}
-          </Box>
-          <Text size="xs" muted>
-            {`efforts (${shortModelName(activeModel.id)}): ${(activeModel.efforts.length > 0 ? activeModel.efforts : ['default'])
+            {totalPages > 1
+              ? [
+                  '  ',
+                  <Link key="next-page" onPress={() => stepModelPage(ch.id, totalPages, 1)}>
+                    {`▸${pageIdx + 1}/${totalPages}`}
+                  </Link>
+                ]
+              : null}
+          </Text>
+          <Text size="xs" muted truncate>
+            {`efforts: ${(activeModel.efforts.length > 0 ? activeModel.efforts : ['default'])
               .map((e) => (e === activeModel.defaultEffort ? `${e}*` : e))
               .join(' · ')}`}
           </Text>
-        </Stack>
+        </>
       ) : ch.efforts.length > 0 ? (
-        <Text size="xs" muted>
+        <Text size="xs" muted truncate>
           {`efforts: ${ch.efforts.join(' · ')}`}
         </Text>
       ) : null}
@@ -294,6 +383,7 @@ export default function QuotaFleetPanel() {
   const loading = read(busy)
   const settingsOpen = read(showSettings)
   const selectedMap = read(selectedModelByChannel)
+  const pageMap = read(modelPageByChannel)
   const errText = read(errorBanner)
 
   if (!state) {
@@ -373,7 +463,8 @@ export default function QuotaFleetPanel() {
               ch,
               !state.policy.disabledProviders.includes(ch.id),
               Boolean(trippedProviders[ch.id]),
-              selectedMap
+              selectedMap,
+              pageMap
             )
           )}
         </Stack>
@@ -400,7 +491,7 @@ export default function QuotaFleetPanel() {
             step={5}
             showValue
             value={state.policy.throttleWarnUsedPercent}
-            onChange={(v) => void handlePolicyPatch({ throttleWarnUsedPercent: v })}
+            onChange={(v) => void handlePolicyPatch({ reserveFloorPercent: undefined, throttleWarnUsedPercent: v })}
           />
           <Slider
             label={`Harvest Window (${state.policy.nearResetMinutes}m)`}
