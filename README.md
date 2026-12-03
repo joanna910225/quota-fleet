@@ -126,19 +126,27 @@ Press **`Cmd+Shift+Y`** (macOS) or **`Ctrl+Shift+Y`** (Windows/Linux), or click 
 Link `skill/` into your agent skill directories so **Codex**, **Claude Code**, **Antigravity**, and **OpenCode** share the exact same live probe engine and policy sliders:
 
 ```sh
-mkdir -p ~/.agents/skills ~/.gemini/config/skills
+mkdir -p ~/.agents/skills ~/.gemini/config/skills ~/.claude/skills
 ln -sfn "$(pwd)/skill" ~/.agents/skills/quota-aware-orchestrator
 ln -sfn ~/.agents/skills/quota-aware-orchestrator ~/.gemini/config/skills/quota-aware-orchestrator
+ln -sfn ~/.agents/skills/quota-aware-orchestrator ~/.claude/skills/quota-aware-orchestrator
 ```
 
-*(Optional)* Add the Pre-Task Gate rule to `~/.gemini/config/GEMINI.md`, `~/.codex/AGENTS.md`, or `~/.claude/CLAUDE.md`:
+*(Optional)* Add the Pre-Task Gate rule to `~/.gemini/config/GEMINI.md`, `~/.codex/AGENTS.md`, `~/.config/opencode/AGENTS.md`, or `~/.claude/CLAUDE.md`:
 
 ```markdown
 ## Pre-Task Quota-Aware Workflow Gate
 - Before executing any complex multi-step engineering plan or multi-agent orchestration, read and follow `~/.agents/skills/quota-aware-orchestrator/SKILL.md`.
-- Run `python3 ~/.agents/skills/quota-aware-orchestrator/scripts/probe-fleet.py --quick --markdown` first to inspect live active channels, remaining window quotas, latest models, and supported reasoning efforts; present the workflow plan and wait for user approval before launching workers.
+- Run `python3 ~/.agents/skills/quota-aware-orchestrator/scripts/probe-fleet.py --quick --markdown` first to inspect live active channels, user-configured capacity tiers (`ABUNDANT` / `STANDARD` / `SCARCE`), remaining window quotas, latest models, and supported reasoning efforts; present the workflow plan and wait for user approval before launching workers.
 - Re-check `probe-fleet.py --quick --json` between orchestration waves and reroute dynamically if a channel enters `AMBER_THROTTLE` or `RED_RESERVED`.
 ```
+
+### 3. Invoking Across Agents
+
+Once linked, any complex task triggers the Pre-Task Gate automatically, or you can invoke it explicitly:
+- **Codex**: `$quota-aware-orchestrator <task>`
+- **Claude Code**: `/quota-aware-orchestrator <task>`
+- **OpenCode 2 / Antigravity**: Ask in natural language (`"Plan with quota-aware-orchestrator..."`)
 
 ---
 
