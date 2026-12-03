@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import pathlib
 import unittest
 
@@ -10,14 +11,175 @@ SPEC.loader.exec_module(probe)
 
 
 class ProbeFleetTests(unittest.TestCase):
-    def test_missing_telemetry_is_excluded(self):
-        watermark, recommendation = probe.compute_watermark(True, True, [], {})
-        self.assertEqual(watermark, "UNKNOWN_QUOTA")
-        self.assertIn("excluded", recommendation)
+    def test_missing_telemetry_distinguishes_expected_vs_unmetered(self):
+        wm_expected, rec_expected = probe.compute_watermark(
+            True, True, [], {}, provider_id="codex", quota_expected=True
+        )
+        self.assertEqual(wm_expected, "UNKNOWN_QUOTA")
+        self.assertIn("excluded", rec_expected)
+
+        wm_unmetered, rec_unmetered = probe.compute_watermark(
+            True, True, [], {}, provider_id="local-ollama", quota_expected=False
+        )
+        self.assertEqual(wm_unmetered, "UNMETERED")
+        self.assertIn("eligible", rec_unmetered)
+
+    def test_circuit_breaker_trip_blocks_until_expiry(self):
+        now_ms = 1_700_000_000_000
+        policy = {
+            "trippedProviders": {
+                "antigravity": {"untilMs": now_ms + 15 * 60_000, "reason": "429 usage limit"}
+            }
+        }
+        wm, rec = probe.compute_watermark(
+            True,
+            True,
+            [{"usedPercent": 5, "remainingPercent": 95, "minutesUntilReset": 100}],
+            policy,
+            provider_id="antigravity",
+            quota_expected=True,
+            now_ms=now_ms,
+        )
+        self.assertEqual(wm, "RED_RESERVED")
+        self.assertIn("429 usage limit", rec)
+
+        wm_after, _ = probe.compute_watermark(
+            True,
+            True,
+            [{"usedPercent": 5, "remainingPercent": 95, "minutesUntilReset": 100}],
+            policy,
+            provider_id="antigravity",
+            quota_expected=True,
+            now_ms=now_ms + 16 * 60_000,
+        )
+        self.assertEqual(wm_after, "GREEN")
+
+    def test_parse_agy_models_supports_tab_and_multi_space_columns(self):
+        sample = "\n".join(
+            [
+                "Fetching available models...",
+                "gemini-4-neon-high\tGemini 4 Neon (High)",
+                "gemini-4-neon-low\tGemini 4 Neon (Low)",
+                "gemini-4-carbon-high\tGemini 4 Carbon (High)",
+                "claude-opus-5-5-high\tClaude Opus 5.5 (High)",
+                "claude-opus-5-5-low\tClaude Opus 5.5 (Low)",
+                "gemini-pro-orchestrator\tOrchestrator (Carbon)",
+            ]
+        )
+        models = probe.parse_agy_models_text(sample)
+        by_id = {m["id"]: m for m in models}
+        self.assertIn("gemini-4-neon", by_id)
+        self.assertEqual(by_id["gemini-4-neon"]["efforts"], ["low", "high"])
+        self.assertTrue(by_id["gemini-4-carbon"]["recommended"])
+        self.assertTrue(by_id["claude-opus-5-5"]["recommended"])
+        self.assertEqual(by_id["claude-opus-5-5"]["group"], "Claude / 3P (via AGY)")
+
+    def test_parse_agy_usage_json_and_dual_pool_watermark(self):
+        now_ms = 1_796_265_000_000
+        payload = {
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {
+                                    "id": "gemini-weekly",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.99,
+                                    "reset_time": "2026-12-10T02:05:34Z",
+                                },
+                                {
+                                    "id": "gemini-5h",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.15,
+                                    "reset_time": "2026-12-03T07:05:34Z",
+                                },
+                            ],
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {
+                                    "id": "3p-5h",
+                                    "window": "5h",
+                                    "remaining_fraction": 1.0,
+                                    "reset_time": "2026-12-03T07:30:43Z",
+                                }
+                            ],
+                        },
+                    ]
+                },
+            },
+        }
+        windows, err = probe.parse_agy_usage_json("⠋ Fetching...\n" + json.dumps(payload), now_ms)
+        self.assertIsNone(err)
+        self.assertEqual([w["key"] for w in windows], ["gemini-5h", "gemini-weekly", "3p-5h"])
+        self.assertEqual(windows[0]["remainingPercent"], 15)
+        self.assertEqual(windows[2]["remainingPercent"], 100)
+
+        # Gemini sub-pool hit 85% used (15% left <= 20% floor), but 3P sub-pool is 100% left -> AMBER_THROTTLE
+        wm, rec = probe.compute_watermark(True, True, windows, {"reserveFloorPercent": 20}, now_ms=now_ms)
+        self.assertEqual(wm, "AMBER_THROTTLE")
+        self.assertIn("3p (100% left)", rec)
+
+    def test_parse_cmd_usage_text_extracts_goat_plan_and_three_windows(self):
+        raw = """
+        USAGE Loading… Press Esc to close
+        USAGE
+        \x1b[1mGOAT Plan\x1b[0m · \x1b[32mactive\x1b[0m
+        █░░░░░░░░░ 10% used
+        2,881 requests this month · 9 days to renew · Extra Credits: $4.65
+        Usage limits
+        5-hour  ░░░░░░░░░░ 0% · resets in 4h 57m
+        Weekly  ░░░░░░░░░░ 12% · resets in 6d 6h
+        Full breakdown at commandcode.ai/user/settings/usage
+        Press Esc to close
+        """
+        windows, plan, err = probe.parse_cmd_usage_text(raw, 1_700_000_000_000)
+        self.assertIsNone(err)
+        self.assertEqual(plan, "GOAT Plan · +$4.65")
+        by_key = {w["key"]: w for w in windows}
+        self.assertEqual(by_key["session"]["remainingPercent"], 100)
+        self.assertEqual(by_key["session"]["minutesUntilReset"], 297)
+        self.assertEqual(by_key["weekly"]["remainingPercent"], 88)
+        self.assertEqual(by_key["monthly"]["remainingPercent"], 90)
+
+    def test_parse_opencode2_models_catalog_sorts_default_and_per_model_efforts(self):
+        catalog = {
+            "rows": [
+                {"id": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5", "efforts": ["low", "high", "max"], "cost": {"output": 10}},
+                {"id": "deepseek/deepseek-v4-pro", "name": "DeepSeek V4 Pro", "efforts": ["high", "max"], "cost": {"output": 1.98}},
+                {"id": "deepseek/deepseek-v4.1-flash", "name": "DeepSeek V4.1 Flash", "efforts": ["max", "low", "high"], "cost": {"output": 0.6}},
+            ]
+        }
+        models = probe.parse_opencode2_models_catalog(catalog, "deepseek/deepseek-v4.1-flash", "high")
+        self.assertEqual(models[0]["id"], "deepseek/deepseek-v4.1-flash")
+        self.assertEqual(models[0]["efforts"], ["low", "high", "max"])
+        self.assertEqual(models[0]["defaultEffort"], "high")
+        self.assertEqual(models[1]["id"], "deepseek/deepseek-v4-pro")
+        self.assertEqual(models[1]["efforts"], ["high", "max"])
+
+    def test_parse_cmd_usage_without_monthly_bar_does_not_misread_5h_used(self):
+        raw = """
+        USAGE
+        Pay-as-you-go Plan · active
+        Usage limits
+        5-hour  ██░░░░░░░░ 20% used · resets in 3h 10m
+        Weekly  █░░░░░░░░░ 10% used · resets in 4d 2h
+        """
+        windows, plan, err = probe.parse_cmd_usage_text(raw, 1_700_000_000_000)
+        self.assertIsNone(err)
+        self.assertEqual(plan, "Pay-as-you-go Plan")
+        self.assertEqual([w["key"] for w in windows], ["session", "weekly"])
 
     def test_invalid_policy_and_window_values_do_not_raise(self):
         policy = {"reserveFloorPercent": "not-a-number", "throttleWarnUsedPercent": None}
-        watermark, _ = probe.compute_watermark(True, True, [{"usedPercent": 10, "remainingPercent": 90, "minutesUntilReset": None}], policy)
+        watermark, _ = probe.compute_watermark(
+            True, True, [{"usedPercent": 10, "remainingPercent": 90, "minutesUntilReset": None}], policy
+        )
         self.assertEqual(watermark, "GREEN")
         windows = probe.extract_windows({"session": {"usedPercent": "broken"}}, 0)
         self.assertEqual(windows, [])

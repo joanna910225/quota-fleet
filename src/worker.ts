@@ -4,7 +4,7 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { ChannelState, CustomCliInput, FleetPolicy, FleetState, StatusBarTone } from './protocol'
+import type { ChannelState, CustomCliInput, FleetPolicy, FleetState, StatusBarTone, TripEntry } from './protocol'
 
 const STORAGE_STATE_KEY = 'fleetState'
 const STORAGE_MOCK_KEY = 'mockFleetState'
@@ -26,6 +26,7 @@ function defaultEmptyState(): FleetState {
       throttleWarnUsedPercent: 50,
       nearResetMinutes: 30,
       disabledProviders: [],
+      trippedProviders: {},
       notes: {}
     },
     statusBar: {
@@ -44,6 +45,20 @@ function enqueueMutation<T>(operation: () => Promise<T>): Promise<T> {
   return result
 }
 
+function sanitizeTripped(raw: Record<string, TripEntry> | undefined, nowMs: number): Record<string, TripEntry> {
+  const active: Record<string, TripEntry> = {}
+  if (!raw || typeof raw !== 'object') return active
+  for (const [pid, info] of Object.entries(raw)) {
+    if (info && typeof info.untilMs === 'number' && info.untilMs > nowMs) {
+      active[pid] = {
+        untilMs: info.untilMs,
+        reason: info.reason || 'Rate limit cooldown'
+      }
+    }
+  }
+  return active
+}
+
 function markProbeFailure(base: FleetState, error: unknown): FleetState {
   const message = error instanceof Error ? error.message : String(error)
   const channels = base.channels.map((channel) =>
@@ -60,24 +75,43 @@ function markProbeFailure(base: FleetState, error: unknown): FleetState {
     ...base,
     probeError: `Latest quota probe failed: ${message}`,
     channels,
-    statusBar: { text: 'Quota: telemetry unavailable', tone: 'warning', tooltip: 'Latest quota probe failed; open Quota Fleet for details.' }
+    statusBar: {
+      text: 'Quota: telemetry unavailable',
+      tone: 'warning',
+      tooltip: 'Latest quota probe failed; open Quota Fleet for details.'
+    }
   }
 }
 
 function recomputeDerivedState(base: FleetState): FleetState {
+  const nowMs = Date.now()
   if (base.probeError) {
     return {
       ...base,
       channels: base.channels.map((channel) =>
         channel.authenticated
-          ? { ...channel, enabledForOrchestration: false, watermark: 'UNKNOWN_QUOTA' as const, recommendation: 'Latest quota probe failed; excluded from orchestration until telemetry is refreshed.' }
+          ? {
+              ...channel,
+              enabledForOrchestration: false,
+              watermark: 'UNKNOWN_QUOTA' as const,
+              recommendation: 'Latest quota probe failed; excluded from orchestration until telemetry is refreshed.'
+            }
           : { ...channel, enabledForOrchestration: false }
       ),
       activeCount: base.channels.filter((channel) => channel.authenticated).length,
-      statusBar: { text: 'Quota: telemetry unavailable', tone: 'warning', tooltip: 'Latest quota probe failed; open Quota Fleet for details.' }
+      statusBar: {
+        text: 'Quota: telemetry unavailable',
+        tone: 'warning',
+        tooltip: 'Latest quota probe failed; open Quota Fleet for details.'
+      }
     }
   }
-  const policy = base.policy
+
+  const trippedMap = sanitizeTripped(base.policy.trippedProviders, nowMs)
+  const policy: FleetPolicy = {
+    ...base.policy,
+    trippedProviders: trippedMap
+  }
   const disabledSet = new Set(policy.disabledProviders)
   const reserveFloor = policy.reserveFloorPercent
   const warnUsed = policy.throttleWarnUsedPercent
@@ -102,17 +136,43 @@ function recomputeDerivedState(base: FleetState): FleetState {
         recommendation: 'Paused by user policy toggle; excluded from orchestration.'
       }
     }
-    if (ch.windows.length === 0) {
+    const tripInfo = trippedMap[ch.id]
+    if (tripInfo) {
+      const mins = Math.max(1, Math.ceil((tripInfo.untilMs - nowMs) / 60_000))
       return {
         ...ch,
         enabledForOrchestration: false,
-        watermark: 'UNKNOWN_QUOTA',
-        recommendation: 'Quota telemetry is unavailable; excluded from orchestration until verified.'
+        watermark: 'RED_RESERVED',
+        recommendation: `Circuit breaker tripped (${tripInfo.reason}) — cooling down for ${mins}m.`
       }
     }
-    const primary = ch.windows[0]
-    const worstUsed = Math.max(...ch.windows.map((w) => w.usedPercent))
-    if (worstUsed >= maxAllowed) {
+    if (ch.windows.length === 0) {
+      const quotaExpected = ch.quotaExpected ?? true
+      if (quotaExpected) {
+        return {
+          ...ch,
+          enabledForOrchestration: false,
+          watermark: 'UNKNOWN_QUOTA',
+          recommendation: 'Quota telemetry is unavailable; excluded from orchestration until verified.'
+        }
+      }
+      return {
+        ...ch,
+        enabledForOrchestration: true,
+        watermark: 'UNMETERED',
+        recommendation: 'Authenticated CLI without % telemetry — eligible per channel toggle (auto-trips on rate limit).'
+      }
+    }
+
+    const poolWorsts: Record<string, number> = {}
+    for (const w of ch.windows) {
+      const pool = w.pool || 'default'
+      poolWorsts[pool] = Math.max(poolWorsts[pool] ?? 0, w.usedPercent)
+    }
+    const poolEntries = Object.entries(poolWorsts)
+    const worstUsed = Math.max(...poolEntries.map(([, u]) => u))
+
+    if (poolEntries.every(([, u]) => u >= maxAllowed)) {
       return {
         ...ch,
         enabledForOrchestration: false,
@@ -120,18 +180,34 @@ function recomputeDerivedState(base: FleetState): FleetState {
         recommendation: `Protected reserve reached (${worstUsed}% used, floor ${reserveFloor}% left). Reroute tasks.`
       }
     }
-    if (
-      primary.minutesUntilReset !== null &&
-      primary.minutesUntilReset <= nearResetMin &&
-      primary.usedPercent < maxAllowed
-    ) {
+
+    if (poolEntries.some(([, u]) => u >= maxAllowed)) {
+      const healthy = poolEntries.filter(([, u]) => u < maxAllowed).map(([p, u]) => `${p} (${100 - u}% left)`)
+      const exhausted = poolEntries.filter(([, u]) => u >= maxAllowed).map(([p, u]) => `${p} (${100 - u}% left)`)
+      return {
+        ...ch,
+        enabledForOrchestration: true,
+        watermark: 'AMBER_THROTTLE',
+        recommendation: `Sub-pool reserve reached on ${exhausted.join(', ')} — route only to healthy sub-pool: ${healthy.join(', ')}.`
+      }
+    }
+
+    const harvestWin = ch.windows.find(
+      (w) =>
+        w.minutesUntilReset !== null &&
+        w.minutesUntilReset <= nearResetMin &&
+        w.usedPercent < maxAllowed &&
+        (poolWorsts[w.pool || 'default'] ?? 0) < maxAllowed
+    )
+    if (harvestWin) {
       return {
         ...ch,
         enabledForOrchestration: true,
         watermark: 'HARVEST_SOON',
-        recommendation: `Window resets in ${primary.minutesUntilReset}m (${primary.remainingPercent}% left) — prioritize before reset!`
+        recommendation: `${harvestWin.label} resets in ${harvestWin.minutesUntilReset}m (${harvestWin.remainingPercent}% left) — prioritize before reset!`
       }
     }
+
     if (worstUsed >= warnUsed) {
       return {
         ...ch,
@@ -140,6 +216,7 @@ function recomputeDerivedState(base: FleetState): FleetState {
         recommendation: `Moderate usage (${worstUsed}% used). Reserve for Approve/Reject gates or lighter models.`
       }
     }
+
     return {
       ...ch,
       enabledForOrchestration: true,
@@ -154,8 +231,17 @@ function recomputeDerivedState(base: FleetState): FleetState {
 
   for (const c of active) {
     if (disabledSet.has(c.id)) continue
-    const firstWin = c.windows[0]
-    parts.push(firstWin ? `${c.shortLabel} ${firstWin.remainingPercent}%` : `${c.shortLabel} ?`)
+    if (trippedMap[c.id]) {
+      parts.push(`${c.shortLabel} !`)
+    } else if (c.windows.length > 0) {
+      const minRem = Math.min(...c.windows.map((w) => w.remainingPercent))
+      parts.push(`${c.shortLabel} ${minRem}%`)
+    } else if (c.watermark === 'UNMETERED') {
+      parts.push(`${c.shortLabel} ✓`)
+    } else {
+      parts.push(`${c.shortLabel} ?`)
+    }
+
     if (c.watermark === 'RED_RESERVED') tone = 'danger'
     else if ((c.watermark === 'AMBER_THROTTLE' || c.watermark === 'UNKNOWN_QUOTA') && tone !== 'danger') tone = 'warning'
   }
@@ -165,17 +251,24 @@ function recomputeDerivedState(base: FleetState): FleetState {
 
   const tooltip =
     active
-      .map((c) =>
-        c.windows.length > 0
-          ? `${c.name}: ${c.windows.map((w) => `${w.label} ${w.remainingPercent}% left (resets ${w.resetDescription})`).join(', ')}`
-          : `${c.name}: ${c.watermark === 'UNKNOWN_QUOTA' ? 'Quota telemetry unavailable' : 'Paused'}`
-      )
+      .map((c) => {
+        if (trippedMap[c.id]) return `${c.name}: Cooldown (${trippedMap[c.id].reason})`
+        if (c.windows.length > 0) {
+          return `${c.name}: ${c.windows
+            .map((w) => `${w.label} ${w.remainingPercent}% left${w.resetDescription ? ` (${w.resetDescription})` : ''}`)
+            .join(', ')}`
+        }
+        if (c.watermark === 'UNMETERED') return `${c.name}: Ready (no % API)`
+        if (c.watermark === 'UNKNOWN_QUOTA') return `${c.name}: Quota telemetry unavailable`
+        return `${c.name}: Paused`
+      })
       .join(' | ') || 'Click to inspect AI provider quotas'
 
   return {
     ...base,
-    updatedAtMs: Date.now(),
+    updatedAtMs: nowMs,
     probeError: null,
+    policy,
     channels,
     activeCount: active.length,
     statusBar: { text, tone, tooltip }
@@ -267,23 +360,38 @@ async function saveAndBroadcast(orca: OrcaWorkerApi, state: FleetState, isMock: 
   return state
 }
 
-async function refreshLiveFleet(orca: OrcaWorkerApi, forceModels = false): Promise<FleetState> {
+async function refreshLiveFleet(orca: OrcaWorkerApi, forceModels = false, refreshUsage = false): Promise<FleetState> {
   const mocked = await orca.storage.get(STORAGE_MOCK_KEY)
   if (mocked && typeof mocked === 'object') {
     const next = recomputeDerivedState(mocked as unknown as FleetState)
     return saveAndBroadcast(orca, next, true)
   }
 
-  if (inFlightProbe && !forceModels) return inFlightProbe
+  while (inFlightProbe) {
+    if (!forceModels && !refreshUsage) return inFlightProbe
+    try {
+      await inFlightProbe
+    } catch {
+      // ignore prior failure before starting explicit forced refresh
+    }
+  }
 
-  const run = (async (): Promise<FleetState> => {
+  let run: Promise<FleetState> | null = null
+  run = (async (): Promise<FleetState> => {
     const script = await resolveProbeScript()
     if (!script) {
       const fallback = markProbeFailure(await loadCurrentState(orca), new Error('probe-fleet.py was not found'))
       return saveAndBroadcast(orca, fallback, false)
     }
     try {
-      const args = forceModels ? [script, '--force-models', '--json'] : [script, '--quick', '--json']
+      const args = [script, '--json']
+      if (forceModels) {
+        args.push('--force-models', '--refresh-usage')
+      } else if (refreshUsage) {
+        args.push('--quick', '--refresh-usage')
+      } else {
+        args.push('--quick')
+      }
       const stdout = await runExecFile('python3', args, 90_000)
       const parsed = recomputeDerivedState(JSON.parse(stdout) as FleetState)
       return await saveAndBroadcast(orca, parsed, false)
@@ -292,7 +400,9 @@ async function refreshLiveFleet(orca: OrcaWorkerApi, forceModels = false): Promi
       const fallback = markProbeFailure(await loadCurrentState(orca), err)
       return saveAndBroadcast(orca, fallback, false)
     } finally {
-      inFlightProbe = null
+      if (inFlightProbe === run) {
+        inFlightProbe = null
+      }
     }
   })()
 
@@ -330,151 +440,214 @@ export default function activate(orca: OrcaWorkerApi): void {
     const forceModels = Boolean(input?.forceModels)
     const wantRefresh = Boolean(input?.refresh || forceModels)
     if (wantRefresh) {
-      return refreshLiveFleet(orca, forceModels)
+      return refreshLiveFleet(orca, forceModels, true)
     }
     const existing = recomputeDerivedState(await loadCurrentState(orca))
     if (existing.channels.length > 0) {
       const isMock = Boolean(await orca.storage.get(STORAGE_MOCK_KEY))
       return saveAndBroadcast(orca, existing, isMock)
     }
-    return refreshLiveFleet(orca, false)
+    return refreshLiveFleet(orca, false, false)
   })
 
-  orca.panels.handle('fleet.toggleChannel', ({ providerId, enabled }) => enqueueMutation(async () => {
-    const mocked = await orca.storage.get(STORAGE_MOCK_KEY)
-    const current = await loadCurrentState(orca)
-    const disabled = new Set(current.policy.disabledProviders)
-    if (enabled) disabled.delete(providerId)
-    else disabled.add(providerId)
-
-    const updatedPolicy: FleetPolicy = {
-      ...current.policy,
-      disabledProviders: Array.from(disabled)
-    }
-
-    if (mocked && typeof mocked === 'object') {
-      const next = recomputeDerivedState({ ...current, policy: updatedPolicy })
-      return saveAndBroadcast(orca, next, true)
-    }
-
-    await atomicWriteJsonFile(userPolicyFile, updatedPolicy)
-    const optimistic = recomputeDerivedState({ ...current, policy: updatedPolicy })
-    return saveAndBroadcast(orca, optimistic, false)
-  }))
-
-  orca.panels.handle('fleet.updatePolicy', (patch) => enqueueMutation(async () => {
-    const mocked = await orca.storage.get(STORAGE_MOCK_KEY)
-    const current = await loadCurrentState(orca)
-    const updatedPolicy: FleetPolicy = {
-      ...current.policy,
-      reserveFloorPercent:
-        typeof patch.reserveFloorPercent === 'number'
-          ? Math.max(5, Math.min(60, Math.round(patch.reserveFloorPercent)))
-          : current.policy.reserveFloorPercent,
-      throttleWarnUsedPercent:
-        typeof patch.throttleWarnUsedPercent === 'number'
-          ? Math.max(20, Math.min(90, Math.round(patch.throttleWarnUsedPercent)))
-          : current.policy.throttleWarnUsedPercent,
-      nearResetMinutes:
-        typeof patch.nearResetMinutes === 'number'
-          ? Math.max(5, Math.min(120, Math.round(patch.nearResetMinutes)))
-          : current.policy.nearResetMinutes
-    }
-
-    if (mocked && typeof mocked === 'object') {
-      const next = recomputeDerivedState({ ...current, policy: updatedPolicy })
-      return saveAndBroadcast(orca, next, true)
-    }
-
-    await atomicWriteJsonFile(userPolicyFile, updatedPolicy)
-    const optimistic = recomputeDerivedState({ ...current, policy: updatedPolicy })
-    return saveAndBroadcast(orca, optimistic, false)
-  }))
-
-  orca.panels.handle('fleet.addCustomCli', (input: CustomCliInput) => enqueueMutation(async () => {
-    const id = input.id.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '-')
-    if (!id) throw new Error('Channel id is required')
-    const mocked = await orca.storage.get(STORAGE_MOCK_KEY)
-    const efforts = input.effortsCsv
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean)
-
-    if (mocked && typeof mocked === 'object') {
+  orca.panels.handle('fleet.toggleChannel', ({ providerId, enabled }) =>
+    enqueueMutation(async () => {
+      const mocked = await orca.storage.get(STORAGE_MOCK_KEY)
       const current = await loadCurrentState(orca)
-      const filtered = current.channels.filter((c) => c.id !== id)
-      const added: ChannelState = {
+      const disabled = new Set(current.policy.disabledProviders)
+      if (enabled) disabled.delete(providerId)
+      else disabled.add(providerId)
+
+      const updatedPolicy: FleetPolicy = {
+        ...current.policy,
+        disabledProviders: Array.from(disabled)
+      }
+
+      if (mocked && typeof mocked === 'object') {
+        const next = recomputeDerivedState({ ...current, policy: updatedPolicy })
+        return saveAndBroadcast(orca, next, true)
+      }
+
+      const diskPolicy = await readJsonFile<Record<string, unknown>>(userPolicyFile, { version: 1 })
+      diskPolicy.version = 1
+      diskPolicy.disabledProviders = updatedPolicy.disabledProviders
+      await atomicWriteJsonFile(userPolicyFile, diskPolicy)
+      const mergedPolicy: FleetPolicy = {
+        ...updatedPolicy,
+        trippedProviders: sanitizeTripped(
+          (diskPolicy.trippedProviders as Record<string, TripEntry> | undefined) ?? current.policy.trippedProviders,
+          Date.now()
+        )
+      }
+      const optimistic = recomputeDerivedState({ ...current, policy: mergedPolicy })
+      return saveAndBroadcast(orca, optimistic, false)
+    })
+  )
+
+  orca.panels.handle('fleet.clearTrip', ({ providerId }) =>
+    enqueueMutation(async () => {
+      const mocked = await orca.storage.get(STORAGE_MOCK_KEY)
+      const current = await loadCurrentState(orca)
+      const tripped = { ...(current.policy.trippedProviders || {}) }
+      delete tripped[providerId]
+
+      const updatedPolicy: FleetPolicy = {
+        ...current.policy,
+        trippedProviders: tripped
+      }
+
+      if (mocked && typeof mocked === 'object') {
+        const next = recomputeDerivedState({ ...current, policy: updatedPolicy })
+        return saveAndBroadcast(orca, next, true)
+      }
+
+      const diskPolicy = await readJsonFile<Record<string, unknown>>(userPolicyFile, { version: 1 })
+      const diskTripped = {
+        ...(((diskPolicy.trippedProviders as Record<string, TripEntry> | undefined) || {}))
+      }
+      delete diskTripped[providerId]
+      diskPolicy.version = 1
+      diskPolicy.trippedProviders = diskTripped
+      await atomicWriteJsonFile(userPolicyFile, diskPolicy)
+      const optimistic = recomputeDerivedState({
+        ...current,
+        policy: { ...updatedPolicy, trippedProviders: diskTripped }
+      })
+      return saveAndBroadcast(orca, optimistic, false)
+    })
+  )
+
+  orca.panels.handle('fleet.updatePolicy', (patch) =>
+    enqueueMutation(async () => {
+      const mocked = await orca.storage.get(STORAGE_MOCK_KEY)
+      const current = await loadCurrentState(orca)
+      const updatedPolicy: FleetPolicy = {
+        ...current.policy,
+        reserveFloorPercent:
+          typeof patch.reserveFloorPercent === 'number'
+            ? Math.max(5, Math.min(60, Math.round(patch.reserveFloorPercent)))
+            : current.policy.reserveFloorPercent,
+        throttleWarnUsedPercent:
+          typeof patch.throttleWarnUsedPercent === 'number'
+            ? Math.max(20, Math.min(90, Math.round(patch.throttleWarnUsedPercent)))
+            : current.policy.throttleWarnUsedPercent,
+        nearResetMinutes:
+          typeof patch.nearResetMinutes === 'number'
+            ? Math.max(5, Math.min(120, Math.round(patch.nearResetMinutes)))
+            : current.policy.nearResetMinutes
+      }
+
+      if (mocked && typeof mocked === 'object') {
+        const next = recomputeDerivedState({ ...current, policy: updatedPolicy })
+        return saveAndBroadcast(orca, next, true)
+      }
+
+      const diskPolicy = await readJsonFile<Record<string, unknown>>(userPolicyFile, { version: 1 })
+      diskPolicy.version = 1
+      diskPolicy.reserveFloorPercent = updatedPolicy.reserveFloorPercent
+      diskPolicy.throttleWarnUsedPercent = updatedPolicy.throttleWarnUsedPercent
+      diskPolicy.nearResetMinutes = updatedPolicy.nearResetMinutes
+      await atomicWriteJsonFile(userPolicyFile, diskPolicy)
+      const mergedPolicy: FleetPolicy = {
+        ...updatedPolicy,
+        trippedProviders: sanitizeTripped(
+          (diskPolicy.trippedProviders as Record<string, TripEntry> | undefined) ?? current.policy.trippedProviders,
+          Date.now()
+        )
+      }
+      const optimistic = recomputeDerivedState({ ...current, policy: mergedPolicy })
+      return saveAndBroadcast(orca, optimistic, false)
+    })
+  )
+
+  orca.panels.handle('fleet.addCustomCli', (input: CustomCliInput) =>
+    enqueueMutation(async () => {
+      const id = input.id.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '-')
+      if (!id) throw new Error('Channel id is required')
+      const mocked = await orca.storage.get(STORAGE_MOCK_KEY)
+      const efforts = input.effortsCsv
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+
+      if (mocked && typeof mocked === 'object') {
+        const current = await loadCurrentState(orca)
+        const filtered = current.channels.filter((c) => c.id !== id)
+        const added: ChannelState = {
+          id,
+          name: input.name.trim() || id,
+          shortLabel: (input.shortLabel.trim() || id.slice(0, 4)).toUpperCase(),
+          source: 'custom-cli',
+          installed: true,
+          authenticated: true,
+          quotaExpected: false,
+          enabledForOrchestration: true,
+          planType: 'CLI',
+          statusError: null,
+          windows: [],
+          resetCredits: 0,
+          watermark: 'UNMETERED',
+          recommendation:
+            'Authenticated CLI without % telemetry — eligible per channel toggle (auto-trips on rate limit).',
+          policyNote: input.budgetNote.trim() || null,
+          defaultModel: null,
+          efforts: efforts.length > 0 ? efforts : ['default'],
+          modelCount: 0,
+          models: []
+        }
+        const next = recomputeDerivedState({ ...current, channels: [...filtered, added] })
+        return saveAndBroadcast(orca, next, true)
+      }
+
+      const existing = await readJsonFile<{ customCliProviders: Record<string, unknown>[] }>(userProvidersFile, {
+        customCliProviders: []
+      })
+      const entry = {
         id,
         name: input.name.trim() || id,
         shortLabel: (input.shortLabel.trim() || id.slice(0, 4)).toUpperCase(),
-        source: 'custom-cli',
-        installed: true,
-        authenticated: true,
-        enabledForOrchestration: false,
-        planType: 'CLI',
-        statusError: null,
-        windows: [],
-        resetCredits: 0,
-        watermark: 'UNKNOWN_QUOTA',
-        recommendation: 'Quota telemetry is unavailable; excluded from orchestration until verified.',
-        policyNote: input.budgetNote.trim() || null,
-        defaultModel: null,
+        binary: input.binary.trim() || id,
+        authCheckCmd: input.authCheckCmd.trim() ? input.authCheckCmd.trim().split(/\s+/) : [],
+        authSuccessPattern: input.authSuccessPattern.trim(),
+        listModelsCmd: input.listModelsCmd.trim() ? input.listModelsCmd.trim().split(/\s+/) : [],
         efforts: efforts.length > 0 ? efforts : ['default'],
-        modelCount: 0,
-        models: []
+        budgetNote: input.budgetNote.trim()
       }
-      const next = recomputeDerivedState({ ...current, channels: [...filtered, added] })
-      return saveAndBroadcast(orca, next, true)
-    }
+      const list = existing.customCliProviders.filter((x) => x.id !== id)
+      list.push(entry)
+      await atomicWriteJsonFile(userProvidersFile, { customCliProviders: list })
+      return refreshLiveFleet(orca, true, true)
+    })
+  )
 
-    const existing = await readJsonFile<{ customCliProviders: Record<string, unknown>[] }>(
-      userProvidersFile,
-      { customCliProviders: [] }
-    )
-    const entry = {
-      id,
-      name: input.name.trim() || id,
-      shortLabel: (input.shortLabel.trim() || id.slice(0, 4)).toUpperCase(),
-      binary: input.binary.trim() || id,
-      authCheckCmd: input.authCheckCmd.trim() ? input.authCheckCmd.trim().split(/\s+/) : [],
-      authSuccessPattern: input.authSuccessPattern.trim(),
-      listModelsCmd: input.listModelsCmd.trim() ? input.listModelsCmd.trim().split(/\s+/) : [],
-      efforts: efforts.length > 0 ? efforts : ['default'],
-      budgetNote: input.budgetNote.trim()
-    }
-    const list = existing.customCliProviders.filter((x) => x.id !== id)
-    list.push(entry)
-    await atomicWriteJsonFile(userProvidersFile, { customCliProviders: list })
-    return refreshLiveFleet(orca, true)
-  }))
-
-  orca.panels.handle('fleet.removeCustomCli', ({ id }) => enqueueMutation(async () => {
-    const mocked = await orca.storage.get(STORAGE_MOCK_KEY)
-    if (mocked && typeof mocked === 'object') {
-      const current = await loadCurrentState(orca)
-      const next = recomputeDerivedState({
-        ...current,
-        channels: current.channels.filter((c) => c.id !== id)
+  orca.panels.handle('fleet.removeCustomCli', ({ id }) =>
+    enqueueMutation(async () => {
+      const mocked = await orca.storage.get(STORAGE_MOCK_KEY)
+      if (mocked && typeof mocked === 'object') {
+        const current = await loadCurrentState(orca)
+        const next = recomputeDerivedState({
+          ...current,
+          channels: current.channels.filter((c) => c.id !== id)
+        })
+        return saveAndBroadcast(orca, next, true)
+      }
+      const existing = await readJsonFile<{ customCliProviders: Record<string, unknown>[] }>(userProvidersFile, {
+        customCliProviders: []
       })
-      return saveAndBroadcast(orca, next, true)
-    }
-    const existing = await readJsonFile<{ customCliProviders: Record<string, unknown>[] }>(
-      userProvidersFile,
-      { customCliProviders: [] }
-    )
-    const list = existing.customCliProviders.filter((x) => x.id !== id)
-    await atomicWriteJsonFile(userProvidersFile, { customCliProviders: list })
-    return refreshLiveFleet(orca, false)
-  }))
+      const list = existing.customCliProviders.filter((x) => x.id !== id)
+      await atomicWriteJsonFile(userProvidersFile, { customCliProviders: list })
+      return refreshLiveFleet(orca, false, false)
+    })
+  )
 
   orca.commands.register('quota-fleet.open', async () => {
     await openQuotaPanel(orca)
-    void refreshLiveFleet(orca, false)
+    void refreshLiveFleet(orca, false, false)
     return 'Opened Quota Fleet'
   })
 
   orca.commands.register('quota-fleet.refresh', async () => {
-    const state = await refreshLiveFleet(orca, false)
+    const state = await refreshLiveFleet(orca, false, true)
     return `Quota Fleet refreshed: ${state.statusBar.text}`
   })
 
@@ -482,7 +655,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (payload.state === 'done' || payload.state === 'waiting' || payload.state === 'blocked') {
       if (eventDebounceTimer) clearTimeout(eventDebounceTimer)
       eventDebounceTimer = setTimeout(() => {
-        void refreshLiveFleet(orca, false)
+        void refreshLiveFleet(orca, false, false)
       }, 2500)
     }
   })
@@ -494,11 +667,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       await pushStatusBar(orca, recomputeDerivedState(mocked as unknown as FleetState))
       return
     }
-    await refreshLiveFleet(orca, false)
+    await refreshLiveFleet(orca, false, false)
   })()
 
   pollTimer = setInterval(() => {
-    void refreshLiveFleet(orca, false)
+    void refreshLiveFleet(orca, false, false)
   }, POLL_INTERVAL_MS)
   const maybeUnref = pollTimer as unknown as { unref?: () => void }
   if (typeof maybeUnref.unref === 'function') maybeUnref.unref()

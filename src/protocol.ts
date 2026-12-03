@@ -3,6 +3,7 @@ export type WatermarkState =
   | 'HARVEST_SOON'
   | 'AMBER_THROTTLE'
   | 'RED_RESERVED'
+  | 'UNMETERED'
   | 'UNKNOWN_QUOTA'
   | 'DISABLED'
   | 'INACTIVE'
@@ -12,6 +13,7 @@ export type StatusBarTone = 'neutral' | 'accent' | 'success' | 'warning' | 'dang
 export type QuotaWindow = {
   key: string
   label: string
+  pool?: string
   usedPercent: number
   remainingPercent: number
   resetsAtMs: number | null
@@ -36,6 +38,7 @@ export type ChannelState = {
   source: 'orca' | 'custom-cli'
   installed: boolean
   authenticated: boolean
+  quotaExpected?: boolean
   enabledForOrchestration: boolean
   planType: string | null
   statusError: string | null
@@ -50,12 +53,18 @@ export type ChannelState = {
   models: ModelSpec[]
 }
 
+export type TripEntry = {
+  untilMs: number
+  reason: string
+}
+
 export type FleetPolicy = {
   version: number
   reserveFloorPercent: number
   throttleWarnUsedPercent: number
   nearResetMinutes: number
   disabledProviders: string[]
+  trippedProviders?: Record<string, TripEntry>
   notes: Record<string, string>
 }
 
@@ -89,6 +98,7 @@ declare module 'orca' {
   interface PluginRequests {
     'fleet.get': { input: { forceModels?: boolean; refresh?: boolean } | undefined; output: FleetState }
     'fleet.toggleChannel': { input: { providerId: string; enabled: boolean }; output: FleetState }
+    'fleet.clearTrip': { input: { providerId: string }; output: FleetState }
     'fleet.updatePolicy': {
       input: {
         reserveFloorPercent?: number

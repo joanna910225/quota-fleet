@@ -14,7 +14,17 @@
       "name": "Gemini · Antigravity",
       "shortLabel": "AGY",
       "rateLimitKey": null,
+      "quotaDiscovery": "agy-usage",
       "modelDiscovery": "agy-cli",
+      "fallbackEfforts": ["low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "id": "opencode2",
+      "name": "OpenCode 2 · CMD",
+      "shortLabel": "OC2",
+      "rateLimitKey": null,
+      "quotaDiscovery": "cmd-pty-usage",
+      "modelDiscovery": "opencode2-cmd",
       "fallbackEfforts": ["low", "medium", "high", "xhigh", "max"]
     },
     {
@@ -35,7 +45,7 @@
     },
     {
       "id": "opencode",
-      "name": "OpenCode",
+      "name": "OpenCode (Go)",
       "shortLabel": "OC",
       "rateLimitKey": "opencodeGo",
       "modelDiscovery": "generic",
@@ -72,34 +82,15 @@
       "rateLimitKey": "zcode",
       "modelDiscovery": "generic",
       "fallbackEfforts": []
+    },
+    {
+      "id": "muse",
+      "name": "Muse",
+      "shortLabel": "Muse",
+      "rateLimitKey": "muse",
+      "modelDiscovery": "generic",
+      "fallbackEfforts": ["low", "medium", "high"]
     }
   ],
-  "customCliProviders": [
-    {
-      "id": "command-code",
-      "name": "Command Code (cmd)",
-      "shortLabel": "CMD",
-      "binary": "cmd",
-      "authCheckCmd": ["cmd", "status"],
-      "authSuccessPattern": "Authentication verified",
-      "defaultModelCmd": ["cmd", "config", "get", "model"],
-      "listModelsCmd": ["cmd", "--list-models"],
-      "efforts": ["off", "low", "high", "max"],
-      "budgetNote": "Open-source / Flash pool recommended; commercial mirrors consume higher credits.",
-      "preferredPrefixes": [
-        "deepseek/",
-        "qwen/",
-        "zai-org/",
-        "z-ai/",
-        "moonshotai/",
-        "minimax",
-        "xiaomi/",
-        "stepfun/",
-        "mistral/",
-        "nvidia/",
-        "recursive/",
-        "stealth/"
-      ]
-    }
-  ]
+  "customCliProviders": []
 }

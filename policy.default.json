@@ -4,7 +4,10 @@
   "throttleWarnUsedPercent": 50,
   "nearResetMinutes": 30,
   "disabledProviders": [],
+  "trippedProviders": {},
   "notes": {
-    "command-code": "Prefer open-source / Flash models (e.g. deepseek) with --effort high; avoid duplicate commercial mirrors."
+    "codex": "Scarce weekly/session allowance: reserve strictly for final tie-breakers or HARVEST_SOON (<30m to reset); route primary work to Antigravity and OpenCode 2.",
+    "antigravity": "Dual independent pools: Gemini Models and Claude/3P Models (Opus/Sonnet 5.5) have separate 5h & weekly quotas.",
+    "opencode2": "CommandCode GOAT pool via OpenCode 2 (`--agent opencode2`): prefer open-source / Flash models (`deepseek-v4.1-flash#high`, `deepseek-v4-pro#high`, `Qwen4-Max#xhigh`)."
   }
 }

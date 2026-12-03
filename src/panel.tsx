@@ -3,14 +3,11 @@ import {
   Badge,
   Box,
   Button,
-  Card,
-  Code,
   Collapsible,
   EmptyState,
-  Heading,
+  IconButton,
   Input,
   plugin,
-  Progress,
   read,
   RelativeTime,
   Row,
@@ -20,20 +17,19 @@ import {
   Spinner,
   Stack,
   Switch,
-  Tab,
-  Tabs,
   Text,
+  update,
   type PanelContext
 } from 'orca'
-import type { ChannelState, FleetState, WatermarkState } from './protocol'
+import type { ChannelState, FleetState, ModelSpec, QuotaWindow } from './protocol'
 
 const fleet = atom<FleetState | null>(null)
 const busy = atom(false)
-const activeTab = atom('activeTab', 'live', { persist: 'plugin' })
-const modelQuery = atom('modelQuery', '')
+const showSettings = atom('showSettings', false)
+const selectedModelByChannel = atom<Record<string, string>>('selectedModelByChannel', {}, { persist: 'plugin' })
 const errorBanner = atom<string | null>(null)
 
-// Add Custom CLI form atoms
+// Optional Custom CLI form atoms (inside Settings drawer)
 const cliId = atom('cliId', '')
 const cliName = atom('cliName', '')
 const cliShort = atom('cliShort', '')
@@ -41,43 +37,57 @@ const cliBinary = atom('cliBinary', '')
 const cliAuthCmd = atom('cliAuthCmd', '')
 const cliAuthMatch = atom('cliAuthMatch', '')
 const cliModelsCmd = atom('cliModelsCmd', '')
-const cliEfforts = atom('cliEfforts', 'off, low, high, max')
+const cliEfforts = atom('cliEfforts', 'low, high, max')
 const cliNote = atom('cliNote', '')
 
-function watermarkTone(wm: WatermarkState): 'success' | 'accent' | 'warning' | 'danger' | 'neutral' {
-  switch (wm) {
-    case 'GREEN':
-      return 'success'
-    case 'HARVEST_SOON':
-      return 'accent'
-    case 'AMBER_THROTTLE':
-      return 'warning'
-    case 'RED_RESERVED':
-      return 'danger'
-    case 'UNKNOWN_QUOTA':
-      return 'warning'
-    default:
-      return 'neutral'
-  }
+function shortWindowLabel(raw: string): string {
+  return raw
+    .replace(/^5h (Session|Window)$/i, '5h')
+    .replace(/^Weekly$/i, 'Wk')
+    .replace(/^Monthly( Plan)?$/i, 'Mo')
+    .replace(/^Gemini 5h$/i, 'Gem 5h')
+    .replace(/^Gemini Weekly$/i, 'Gem Wk')
+    .replace(/^Claude\/3P 5h$/i, '3P 5h')
+    .replace(/^Claude\/3P Weekly$/i, '3P Wk')
 }
 
-function watermarkLabel(wm: WatermarkState): string {
-  switch (wm) {
-    case 'GREEN':
-      return 'GREEN · Ready'
-    case 'HARVEST_SOON':
-      return 'HARVEST · Resets Soon'
-    case 'AMBER_THROTTLE':
-      return 'AMBER · Throttle'
-    case 'RED_RESERVED':
-      return 'RED · Reserve Protected'
-    case 'UNKNOWN_QUOTA':
-      return 'QUOTA UNKNOWN · Excluded'
-    case 'DISABLED':
-      return 'PAUSED'
-    case 'INACTIVE':
-      return 'SIGNED OUT'
+function formatOneWindow(w: QuotaWindow): string {
+  const lbl = shortWindowLabel(w.label)
+  const rst = w.resetDescription ? ` (${w.resetDescription})` : ''
+  return `${lbl} ${w.remainingPercent}%${rst}`
+}
+
+function formatCompactQuotas(ch: ChannelState): string {
+  if (ch.windows.length > 0) {
+    const parts = ch.windows.map(formatOneWindow)
+    if (ch.resetCredits > 0) {
+      parts.push(`Reset ×${ch.resetCredits}`)
+    }
+    return parts.join(' · ')
   }
+  if (ch.watermark === 'UNMETERED') return 'Ready (no % telemetry)'
+  if (ch.watermark === 'DISABLED') return 'Paused'
+  return 'Quota telemetry unavailable — excluded'
+}
+
+function shortModelName(fullId: string): string {
+  const stripped = fullId.replace(/^commandcode\//, '')
+  const slashIdx = stripped.indexOf('/')
+  return slashIdx >= 0 ? stripped.slice(slashIdx + 1) : stripped
+}
+
+function selectModelForChannel(channelId: string, modelId: string): void {
+  update(selectedModelByChannel, (prev) => ({ ...prev, [channelId]: modelId }))
+}
+
+function resolveSelectedModel(ch: ChannelState, selectedMap: Record<string, string>): ModelSpec | null {
+  if (ch.models.length === 0) return null
+  const chosenId = selectedMap[ch.id] || ch.defaultModel
+  if (chosenId) {
+    const found = ch.models.find((m) => m.id === chosenId)
+    if (found) return found
+  }
+  return ch.models[0]
 }
 
 async function refreshFleet(forceModels = false): Promise<void> {
@@ -96,6 +106,15 @@ async function refreshFleet(forceModels = false): Promise<void> {
 async function handleToggle(providerId: string, enabled: boolean): Promise<void> {
   try {
     const next = await plugin.request('fleet.toggleChannel', { providerId, enabled })
+    set(fleet, next)
+  } catch (err) {
+    set(errorBanner, err instanceof Error ? err.message : String(err))
+  }
+}
+
+async function handleClearTrip(providerId: string): Promise<void> {
+  try {
+    const next = await plugin.request('fleet.clearTrip', { providerId })
     set(fleet, next)
   } catch (err) {
     set(errorBanner, err instanceof Error ? err.message : String(err))
@@ -124,17 +143,21 @@ async function submitCustomCli(): Promise<void> {
   set(busy, true)
   set(errorBanner, null)
   try {
-    const next = await plugin.request('fleet.addCustomCli', {
-      id,
-      name: read(cliName).trim() || id,
-      shortLabel: read(cliShort).trim() || id.slice(0, 4).toUpperCase(),
-      binary: read(cliBinary).trim() || id,
-      authCheckCmd: read(cliAuthCmd).trim(),
-      authSuccessPattern: read(cliAuthMatch).trim(),
-      listModelsCmd: read(cliModelsCmd).trim(),
-      effortsCsv: read(cliEfforts).trim() || 'low, high',
-      budgetNote: read(cliNote).trim()
-    }, { timeoutMs: 120_000 })
+    const next = await plugin.request(
+      'fleet.addCustomCli',
+      {
+        id,
+        name: read(cliName).trim() || id,
+        shortLabel: read(cliShort).trim() || id.slice(0, 4).toUpperCase(),
+        binary: read(cliBinary).trim() || id,
+        authCheckCmd: read(cliAuthCmd).trim(),
+        authSuccessPattern: read(cliAuthMatch).trim(),
+        listModelsCmd: read(cliModelsCmd).trim(),
+        effortsCsv: read(cliEfforts).trim() || 'low, high',
+        budgetNote: read(cliNote).trim()
+      },
+      { timeoutMs: 120_000 }
+    )
     set(fleet, next)
     set(cliId, '')
     set(cliName, '')
@@ -144,7 +167,7 @@ async function submitCustomCli(): Promise<void> {
     set(cliAuthMatch, '')
     set(cliModelsCmd, '')
     set(cliNote, '')
-    set(activeTab, 'live')
+    set(showSettings, false)
   } catch (err) {
     set(errorBanner, err instanceof Error ? err.message : String(err))
   } finally {
@@ -172,131 +195,116 @@ export function setup(ctx: PanelContext): void {
   )
 }
 
-function renderChannelCard(ch: ChannelState, query: string, policyEnabled: boolean) {
-  const q = query.trim().toLowerCase()
-  const filteredModels = q
-    ? ch.models.filter(
-        (m) =>
-          m.id.toLowerCase().includes(q) ||
-          m.description.toLowerCase().includes(q) ||
-          m.group.toLowerCase().includes(q)
-      )
-    : ch.models
-  const visibleModels = filteredModels.slice(0, 18)
+function renderHarnessRow(
+  ch: ChannelState,
+  policyEnabled: boolean,
+  isTripped: boolean,
+  selectedMap: Record<string, string>
+) {
+  const activeModel = resolveSelectedModel(ch, selectedMap)
+  const topSlice = ch.models.slice(0, 16)
+  const displayModels =
+    activeModel && !topSlice.some((m) => m.id === activeModel.id)
+      ? [activeModel, ...topSlice.slice(0, 15)]
+      : topSlice
+  const quotaTone =
+    ch.watermark === 'RED_RESERVED'
+      ? 'danger'
+      : ch.watermark === 'AMBER_THROTTLE' || ch.watermark === 'UNKNOWN_QUOTA'
+        ? 'warning'
+        : undefined
 
   return (
-    <Card
-      key={ch.id}
-      title={`${ch.name}${ch.planType ? ` (${ch.planType})` : ''}`}
-      description={ch.recommendation}
-    >
-      <Stack gap="sm">
-        <Row justify="between" align="center" wrap>
-          <Badge tone={watermarkTone(ch.watermark)}>{watermarkLabel(ch.watermark)}</Badge>
-          <Switch
-            label="Use in Orchestrator"
-            checked={policyEnabled}
-            onChange={(checked) => void handleToggle(ch.id, checked)}
-          />
+    <Box key={ch.id} padding="xs" border radius="sm" gap="xs">
+      <Row justify="between" align="center">
+        <Row gap="xs" align="center" wrap>
+          <Text size="xs" weight="semibold">
+            {ch.name}
+          </Text>
+          {ch.planType ? (
+            <Text size="xs" muted>
+              {ch.planType}
+            </Text>
+          ) : null}
+          {isTripped ? (
+            <Badge tone="danger">Cooldown</Badge>
+          ) : ch.watermark === 'UNKNOWN_QUOTA' ? (
+            <Badge tone="warning">No Telemetry</Badge>
+          ) : ch.watermark === 'RED_RESERVED' ? (
+            <Badge tone="danger">Reserve</Badge>
+          ) : ch.watermark === 'AMBER_THROTTLE' ? (
+            <Badge tone="warning">Throttle</Badge>
+          ) : ch.watermark === 'HARVEST_SOON' ? (
+            <Badge tone="accent">Harvest</Badge>
+          ) : !policyEnabled ? (
+            <Badge tone="neutral">Off</Badge>
+          ) : null}
+          {isTripped ? (
+            <Button size="xs" variant="outline" onPress={() => void handleClearTrip(ch.id)}>
+              Clear Cooldown
+            </Button>
+          ) : null}
         </Row>
+        <Switch label="On" checked={policyEnabled} onChange={(checked) => void handleToggle(ch.id, checked)} />
+      </Row>
 
-        {ch.windows.map((w) => (
-          <Box key={w.key} direction="column" gap="xs" padding="xs" background="muted" radius="sm">
-            <Row justify="between" align="center">
-              <Text size="xs" weight="semibold">
-                {w.label}: {w.remainingPercent}% left
-              </Text>
-              <Text size="xs" muted>
-                used {w.usedPercent}%{w.resetDescription ? ` · resets ${w.resetDescription}` : ''}
-              </Text>
-            </Row>
-            <Progress label={w.label} labelHidden value={w.remainingPercent} />
-            {w.resetsAtMs !== null ? (
-              <Text size="xs" muted>
-                Window resets <RelativeTime at={w.resetsAtMs} />
-              </Text>
-            ) : null}
+      <Text size="xs" tone={quotaTone} muted={!policyEnabled}>
+        {formatCompactQuotas(ch)}
+      </Text>
+
+      {displayModels.length > 0 && activeModel ? (
+        <Stack gap="none">
+          <Box direction="row" scroll="x" gap="xs" align="center">
+            <Text size="xs" muted>
+              models:
+            </Text>
+            {displayModels.map((m) => {
+              const selected = m.id === activeModel.id
+              return (
+                <Button
+                  key={m.id}
+                  size="xs"
+                  variant={selected ? 'outline' : 'ghost'}
+                  tone={selected ? 'accent' : 'neutral'}
+                  tooltip={m.description ? `${m.id} — ${m.description}` : m.id}
+                  onPress={() => selectModelForChannel(ch.id, m.id)}
+                >
+                  {shortModelName(m.id)}
+                </Button>
+              )
+            })}
           </Box>
-        ))}
-
-        {ch.resetCredits > 0 ? (
-          <Text size="xs" tone="accent">
-            Rate-limit reset credits available: {ch.resetCredits}
-          </Text>
-        ) : null}
-
-        {ch.policyNote ? (
           <Text size="xs" muted>
-            Note: {ch.policyNote}
+            {`efforts (${shortModelName(activeModel.id)}): ${(activeModel.efforts.length > 0 ? activeModel.efforts : ['default'])
+              .map((e) => (e === activeModel.defaultEffort ? `${e}*` : e))
+              .join(' · ')}`}
           </Text>
-        ) : null}
-
-        <Collapsible
-          title={`Models & Efforts (${ch.modelCount > 0 ? ch.modelCount : ch.efforts.length})`}
-          description={ch.defaultModel ? `Default: ${ch.defaultModel}` : `Efforts: ${ch.efforts.join(', ') || 'default'}`}
-        >
-          <Stack gap="xs">
-            {ch.efforts.length > 0 ? (
-              <Row gap="xs" wrap align="center">
-                <Text size="xs" muted>
-                  Channel efforts:
-                </Text>
-                {ch.efforts.map((eff) => (
-                  <Badge key={eff} tone="neutral">
-                    {eff}
-                  </Badge>
-                ))}
-              </Row>
-            ) : null}
-
-            {visibleModels.map((m) => (
-              <Box key={m.id} direction="column" gap="xs" padding="xs" border radius="sm">
-                <Row justify="between" align="center" wrap>
-                  <Code>{m.id}</Code>
-                  {m.recommended ? <Badge tone="success">Recommended</Badge> : null}
-                </Row>
-                {m.description ? (
-                  <Text size="xs" muted>
-                    {m.description}
-                  </Text>
-                ) : null}
-                <Row gap="xs" wrap>
-                  {m.efforts.map((eff) => (
-                    <Badge key={eff} tone={eff === m.defaultEffort ? 'accent' : 'neutral'}>
-                      {eff}
-                    </Badge>
-                  ))}
-                </Row>
-              </Box>
-            ))}
-
-            {filteredModels.length > visibleModels.length ? (
-              <Text size="xs" muted>
-                Showing {visibleModels.length} of {filteredModels.length} models — use the search box above to filter all {ch.modelCount} models.
-              </Text>
-            ) : null}
-          </Stack>
-        </Collapsible>
-      </Stack>
-    </Card>
+        </Stack>
+      ) : ch.efforts.length > 0 ? (
+        <Text size="xs" muted>
+          {`efforts: ${ch.efforts.join(' · ')}`}
+        </Text>
+      ) : null}
+    </Box>
   )
 }
 
 export default function QuotaFleetPanel() {
   const state = read(fleet)
   const loading = read(busy)
-  const tab = read(activeTab)
-  const query = read(modelQuery)
+  const settingsOpen = read(showSettings)
+  const selectedMap = read(selectedModelByChannel)
   const errText = read(errorBanner)
 
   if (!state) {
     return (
-      <Stack gap="md" align="center">
-        {errText ? <Text>{errText}</Text> : <Spinner label="Probing live AI subscriptions & models..." />}
-        <Text size="sm" muted>
-          Scanning Orca accounts and installed agent CLIs...
-        </Text>
-        {errText ? <Button disabled={loading} onPress={() => void refreshFleet()}>Retry</Button> : null}
+      <Stack gap="sm" align="center">
+        {errText ? <Text size="xs">{errText}</Text> : <Spinner label="Probing quotas..." />}
+        {errText ? (
+          <Button size="xs" disabled={loading} onPress={() => void refreshFleet()}>
+            Retry
+          </Button>
+        ) : null}
       </Stack>
     )
   }
@@ -304,36 +312,43 @@ export default function QuotaFleetPanel() {
   const activeChannels = state.channels.filter((c) => c.authenticated)
   const inactiveChannels = state.channels.filter((c) => !c.authenticated)
   const customChannels = state.channels.filter((c) => c.source === 'custom-cli')
+  const trippedProviders = state.policy.trippedProviders || {}
 
   return (
-    <Stack gap="md">
-      <Row justify="between" align="center" wrap>
-        <Stack gap="none">
-          <Heading level={2}>Quota Fleet</Heading>
-          <Text size="xs" muted>
-            Updated <RelativeTime at={state.updatedAtMs} />
+    <Stack gap="xs">
+      <Row justify="between" align="center">
+        <Row gap="xs" align="center">
+          <Text size="sm" weight="semibold">
+            Quota Fleet
           </Text>
-        </Stack>
-        <Row gap="xs">
-          <Button
+          <Text size="xs" muted>
+            <RelativeTime at={state.updatedAtMs} />
+          </Text>
+        </Row>
+        <Row gap="none">
+          <IconButton
             size="xs"
-            variant="outline"
+            variant="ghost"
             icon="refresh"
+            label="Refresh quotas"
             disabled={loading}
             onPress={() => void refreshFleet(false)}
-          >
-            {loading ? 'Syncing...' : 'Refresh'}
-          </Button>
-          <Button
+          />
+          <IconButton
             size="xs"
             variant="ghost"
             icon="search"
+            label="Rescan models"
             disabled={loading}
-            tooltip="Force re-scan all CLI model lists"
             onPress={() => void refreshFleet(true)}
-          >
-            Scan Models
-          </Button>
+          />
+          <IconButton
+            size="xs"
+            variant={settingsOpen ? 'outline' : 'ghost'}
+            icon="settings"
+            label="Policy and custom channels"
+            onPress={() => update(showSettings, (v) => !v)}
+          />
         </Row>
       </Row>
 
@@ -345,197 +360,141 @@ export default function QuotaFleetPanel() {
         </Box>
       ) : null}
 
-      <Tabs label="Quota Fleet Views" value={tab} onChange={(v) => set(activeTab, v)}>
-        <Tab value="live" label={`Live (${activeChannels.length})`} icon="gauge">
-          <Stack gap="sm">
-            <Input
-              label="Filter models"
-              labelHidden
-              type="search"
-              value={query}
-              placeholder="Search models across channels (e.g. astra, gemini-4, deepseek, qwen)..."
-              onChange={(v) => set(modelQuery, v)}
-            />
+      {activeChannels.length === 0 ? (
+        <EmptyState
+          icon="plug"
+          title="No signed-in AI channels"
+          description="Sign in via Orca Settings or CLI, then refresh."
+        />
+      ) : (
+        <Stack gap="xs">
+          {activeChannels.map((ch) =>
+            renderHarnessRow(
+              ch,
+              !state.policy.disabledProviders.includes(ch.id),
+              Boolean(trippedProviders[ch.id]),
+              selectedMap
+            )
+          )}
+        </Stack>
+      )}
 
-            {activeChannels.length === 0 ? (
-              <EmptyState
-                icon="plug"
-                title="No signed-in AI channels detected"
-                description="Sign in via Orca Settings > AI Provider Accounts or your agent CLI, then press Refresh."
-              />
-            ) : (
-              activeChannels.map((ch) => renderChannelCard(ch, query, !state.policy.disabledProviders.includes(ch.id)))
-            )}
+      {settingsOpen ? (
+        <Box padding="xs" border radius="sm" gap="sm">
+          <Text size="xs" weight="semibold">
+            Watermark Policy
+          </Text>
+          <Slider
+            label={`Reserve Floor (${state.policy.reserveFloorPercent}%)`}
+            min={5}
+            max={50}
+            step={5}
+            showValue
+            value={state.policy.reserveFloorPercent}
+            onChange={(v) => void handlePolicyPatch({ reserveFloorPercent: v })}
+          />
+          <Slider
+            label={`Amber Throttle (${state.policy.throttleWarnUsedPercent}% used)`}
+            min={25}
+            max={85}
+            step={5}
+            showValue
+            value={state.policy.throttleWarnUsedPercent}
+            onChange={(v) => void handlePolicyPatch({ throttleWarnUsedPercent: v })}
+          />
+          <Slider
+            label={`Harvest Window (${state.policy.nearResetMinutes}m)`}
+            min={10}
+            max={90}
+            step={5}
+            showValue
+            value={state.policy.nearResetMinutes}
+            onChange={(v) => void handlePolicyPatch({ nearResetMinutes: v })}
+          />
 
-            {inactiveChannels.length > 0 ? (
-              <Collapsible
-                title={`Inactive / Signed-Out Channels (${inactiveChannels.length})`}
-                description="Sign in to activate automatically — zero config needed"
-              >
-                <Stack gap="xs">
-                  {inactiveChannels.map((ch) => (
-                    <Box key={ch.id} direction="column" gap="none" padding="xs" background="muted" radius="sm">
-                      <Row justify="between" align="center">
-                        <Text size="xs" weight="semibold">
-                          {ch.name}
-                        </Text>
-                        <Badge tone="neutral">{ch.installed ? 'Signed Out' : 'CLI Not Installed'}</Badge>
-                      </Row>
-                      {ch.statusError ? (
-                        <Text size="xs" muted>
-                          {ch.statusError}
-                        </Text>
-                      ) : null}
-                    </Box>
-                  ))}
-                </Stack>
-              </Collapsible>
-            ) : null}
-          </Stack>
-        </Tab>
+          <Separator />
 
-        <Tab value="channels" label="Channels" icon="add">
-          <Stack gap="md">
-            <Card
-              title="Add Custom CLI Channel"
-              description="Orca-native providers (Codex, Claude, Gemini AGY, Cursor, Kimi, MiniMax, Grok) appear automatically on login. Add standalone CLIs (like cmd) here."
-            >
-              <Stack gap="sm">
-                <Input
-                  label="Channel ID"
-                  value={read(cliId)}
-                  placeholder="e.g. my-agent-cli"
-                  onChange={(v) => set(cliId, v)}
-                />
-                <Row gap="xs">
-                  <Input
-                    label="Display Name"
-                    value={read(cliName)}
-                    placeholder="e.g. My Agent CLI"
-                    onChange={(v) => set(cliName, v)}
-                  />
-                  <Input
-                    label="Status Bar Short Label"
-                    value={read(cliShort)}
-                    placeholder="e.g. MYCLI"
-                    maxLength={8}
-                    onChange={(v) => set(cliShort, v)}
-                  />
-                </Row>
-                <Input
-                  label="Executable Binary"
-                  value={read(cliBinary)}
-                  placeholder="e.g. cmd"
-                  onChange={(v) => set(cliBinary, v)}
-                />
-                <Input
-                  label="Auth Check Command (optional)"
-                  value={read(cliAuthCmd)}
-                  placeholder="e.g. cmd status"
-                  onChange={(v) => set(cliAuthCmd, v)}
-                />
-                <Input
-                  label="Auth Success Substring (optional)"
-                  value={read(cliAuthMatch)}
-                  placeholder="e.g. Authentication verified"
-                  onChange={(v) => set(cliAuthMatch, v)}
-                />
-                <Input
-                  label="List Models Command (optional)"
-                  value={read(cliModelsCmd)}
-                  placeholder="e.g. cmd --list-models"
-                  onChange={(v) => set(cliModelsCmd, v)}
-                />
-                <Input
-                  label="Supported Efforts (comma-separated)"
-                  value={read(cliEfforts)}
-                  placeholder="off, low, high, max"
-                  onChange={(v) => set(cliEfforts, v)}
-                />
-                <Input
-                  label="Orchestrator Routing Note (optional)"
-                  value={read(cliNote)}
-                  placeholder="e.g. Prefer open-source Flash models"
-                  onChange={(v) => set(cliNote, v)}
-                />
-                <Button icon="add" disabled={loading} onPress={() => void submitCustomCli()}>
-                  Save & Probe Channel
-                </Button>
-              </Stack>
-            </Card>
-
-            <Separator />
-
+          <Collapsible title="Add Custom CLI">
             <Stack gap="xs">
-              <Heading level={3}>Registered Custom CLIs ({customChannels.length})</Heading>
-              {customChannels.map((ch) => (
-                <Box key={ch.id} direction="row" justify="between" align="center" padding="xs" border radius="sm">
-                  <Stack gap="none">
-                    <Text size="xs" weight="semibold">
-                      {ch.name} ({ch.id})
-                    </Text>
-                    <Text size="xs" muted>
-                      {ch.modelCount} models · efforts: {ch.efforts.join(', ')}
-                    </Text>
-                  </Stack>
-                  {ch.id !== 'command-code' ? (
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      tone="danger"
-                      icon="delete"
-                      onPress={() => void removeCustom(ch.id)}
-                    >
-                      Remove
-                    </Button>
-                  ) : (
-                    <Badge tone="neutral">Built-in</Badge>
-                  )}
-                </Box>
-              ))}
+              <Input
+                label="Channel ID"
+                value={read(cliId)}
+                placeholder="e.g. my-cli"
+                onChange={(v) => set(cliId, v)}
+              />
+              <Row gap="xs">
+                <Input
+                  label="Display Name"
+                  value={read(cliName)}
+                  placeholder="My CLI"
+                  onChange={(v) => set(cliName, v)}
+                />
+                <Input
+                  label="Short Label"
+                  value={read(cliShort)}
+                  placeholder="MYCLI"
+                  maxLength={8}
+                  onChange={(v) => set(cliShort, v)}
+                />
+              </Row>
+              <Input
+                label="Binary"
+                value={read(cliBinary)}
+                placeholder="ollama"
+                onChange={(v) => set(cliBinary, v)}
+              />
+              <Input
+                label="Auth Check Cmd"
+                value={read(cliAuthCmd)}
+                placeholder="ollama -v"
+                onChange={(v) => set(cliAuthCmd, v)}
+              />
+              <Input
+                label="Auth Substring"
+                value={read(cliAuthMatch)}
+                placeholder="version"
+                onChange={(v) => set(cliAuthMatch, v)}
+              />
+              <Input
+                label="List Models Cmd"
+                value={read(cliModelsCmd)}
+                placeholder="ollama list"
+                onChange={(v) => set(cliModelsCmd, v)}
+              />
+              <Input
+                label="Efforts (CSV)"
+                value={read(cliEfforts)}
+                placeholder="low, high, max"
+                onChange={(v) => set(cliEfforts, v)}
+              />
+              <Button size="xs" icon="add" disabled={loading} onPress={() => void submitCustomCli()}>
+                Save & Probe Channel
+              </Button>
             </Stack>
-          </Stack>
-        </Tab>
+          </Collapsible>
 
-        <Tab value="policy" label="Policy" icon="settings">
-          <Stack gap="md">
-            <Card
-              title="Orchestrator Watermark Policy"
-              description="Shared live with the global `quota-aware-orchestrator` skill (~/.config/quota-fleet/user-policy.json)."
-            >
-              <Stack gap="md">
-                <Slider
-                  label={`Interactive Reserve Floor (${state.policy.reserveFloorPercent}% kept untouched)`}
-                  min={5}
-                  max={50}
-                  step={5}
-                  showValue
-                  value={state.policy.reserveFloorPercent}
-                  onChange={(v) => void handlePolicyPatch({ reserveFloorPercent: v })}
-                />
-                <Slider
-                  label={`Amber Throttle Warning (${state.policy.throttleWarnUsedPercent}% used -> Judge-only / lighter models)`}
-                  min={25}
-                  max={85}
-                  step={5}
-                  showValue
-                  value={state.policy.throttleWarnUsedPercent}
-                  onChange={(v) => void handlePolicyPatch({ throttleWarnUsedPercent: v })}
-                />
-                <Slider
-                  label={`Near-Reset Harvest Window (${state.policy.nearResetMinutes} min before reset)`}
-                  min={10}
-                  max={90}
-                  step={5}
-                  showValue
-                  value={state.policy.nearResetMinutes}
-                  onChange={(v) => void handlePolicyPatch({ nearResetMinutes: v })}
-                />
+          {customChannels.map((ch) => (
+            <Row key={ch.id} justify="between" align="center">
+              <Text size="xs">{ch.name}</Text>
+              <Button size="xs" variant="ghost" tone="danger" onPress={() => void removeCustom(ch.id)}>
+                Remove
+              </Button>
+            </Row>
+          ))}
+
+          {inactiveChannels.length > 0 ? (
+            <Collapsible title={`Signed Out (${inactiveChannels.length})`}>
+              <Stack gap="none">
+                {inactiveChannels.map((ch) => (
+                  <Text key={ch.id} size="xs" muted>
+                    {`${ch.name}: ${ch.installed ? 'Signed out' : 'Not installed'}`}
+                  </Text>
+                ))}
               </Stack>
-            </Card>
-          </Stack>
-        </Tab>
-      </Tabs>
+            </Collapsible>
+          ) : null}
+        </Box>
+      ) : null}
     </Stack>
   )
 }
