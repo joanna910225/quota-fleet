@@ -138,9 +138,6 @@ function tinyModelName(channelId: string, fullId: string): string {
       .replace(/^deepseek-/, 'ds-')
       .replace(/-preview$/, '')
   }
-  if (channelId === 'cursor' && name === 'cursor-default') {
-    return 'default'
-  }
   return name
 }
 

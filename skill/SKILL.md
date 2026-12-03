@@ -52,6 +52,6 @@ At the end of each orchestration wave, before dispatching the next wave:
 
 ## 3. Adding or Updating Channels
 
-- **Orca-native providers** (`codex`, `antigravity`, `opencode2`, `claude`, `cursor`, `opencode`, `kimi`, `minimax`, `grok`, `zcode`, `muse`): zero config — logging in or out automatically activates or hides the channel.
+- **Orca-native providers** (`codex`, `antigravity`, `opencode2`, `claude`, `opencode`, `kimi`, `minimax`, `grok`, `zcode`, `muse`): zero config — logging in or out automatically activates or hides the channel.
 - **Custom CLI tools**: managed via `~/.config/quota-fleet/user-providers.json` (or the gear icon in the **Quota Fleet** Orca sidebar panel).
 - **Per-channel toggles & reserve floor**: managed via `~/.config/quota-fleet/user-policy.json` (or the **Quota Fleet** Orca sidebar panel).

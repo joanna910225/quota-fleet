@@ -36,14 +36,6 @@
       "fallbackEfforts": ["low", "medium", "high", "xhigh"]
     },
     {
-      "id": "cursor",
-      "name": "Cursor",
-      "shortLabel": "Cursor",
-      "rateLimitKey": "cursor",
-      "modelDiscovery": "generic",
-      "fallbackEfforts": ["low", "medium", "high"]
-    },
-    {
       "id": "opencode",
       "name": "OpenCode (Go)",
       "shortLabel": "OC",
