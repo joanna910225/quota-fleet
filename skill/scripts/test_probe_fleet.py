@@ -175,6 +175,12 @@ class ProbeFleetTests(unittest.TestCase):
         self.assertEqual(plan, "Pay-as-you-go Plan")
         self.assertEqual([w["key"] for w in windows], ["session", "weekly"])
 
+    def test_sanitize_tiers_keeps_valid_tiers_only(self):
+        cleaned = probe.sanitize_tiers(
+            {"codex": "scarce", "antigravity": "abundant", "opencode2": "standard", "bad": "huge"}
+        )
+        self.assertEqual(cleaned, {"codex": "scarce", "antigravity": "abundant", "opencode2": "standard"})
+
     def test_invalid_policy_and_window_values_do_not_raise(self):
         policy = {"reserveFloorPercent": "not-a-number", "throttleWarnUsedPercent": None}
         watermark, _ = probe.compute_watermark(

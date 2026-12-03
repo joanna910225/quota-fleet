@@ -8,6 +8,8 @@ export type WatermarkState =
   | 'DISABLED'
   | 'INACTIVE'
 
+export type CapacityTier = 'abundant' | 'standard' | 'scarce'
+
 export type StatusBarTone = 'neutral' | 'accent' | 'success' | 'warning' | 'danger'
 
 export type QuotaWindow = {
@@ -39,6 +41,7 @@ export type ChannelState = {
   installed: boolean
   authenticated: boolean
   quotaExpected?: boolean
+  tier?: CapacityTier
   enabledForOrchestration: boolean
   planType: string | null
   statusError: string | null
@@ -65,6 +68,7 @@ export type FleetPolicy = {
   nearResetMinutes: number
   disabledProviders: string[]
   trippedProviders?: Record<string, TripEntry>
+  channelTiers?: Record<string, CapacityTier>
   notes: Record<string, string>
 }
 
@@ -98,6 +102,7 @@ declare module 'orca' {
   interface PluginRequests {
     'fleet.get': { input: { forceModels?: boolean; refresh?: boolean } | undefined; output: FleetState }
     'fleet.toggleChannel': { input: { providerId: string; enabled: boolean }; output: FleetState }
+    'fleet.setChannelTier': { input: { providerId: string; tier: CapacityTier }; output: FleetState }
     'fleet.clearTrip': { input: { providerId: string }; output: FleetState }
     'fleet.updatePolicy': {
       input: {

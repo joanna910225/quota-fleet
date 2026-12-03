@@ -25,6 +25,7 @@ const compactFleet: FleetState = {
       installed: true,
       authenticated: true,
       quotaExpected: true,
+      tier: 'abundant',
       enabledForOrchestration: true,
       planType: 'GOAT Plan · +$4.65',
       statusError: null,
@@ -100,15 +101,31 @@ const compactFleet: FleetState = {
   ]
 }
 
-test('renders inline small-text models without scrollbars or bars and switches efforts on click', async () => {
-  const host = mockHost({ requests: { 'fleet.get': () => compactFleet } })
+test('renders inline small-text models and cycles channel capacity tier on click', async () => {
+  const tierChanges: Array<{ providerId: string; tier: string }> = []
+  const host = mockHost({
+    requests: {
+      'fleet.get': () => compactFleet,
+      'fleet.setChannelTier': ({ providerId, tier }) => {
+        tierChanges.push({ providerId, tier })
+        return {
+          ...compactFleet,
+          channels: compactFleet.channels.map((c) => (c.id === providerId ? { ...c, tier } : c))
+        }
+      }
+    }
+  })
   const view = await mount(panel, { host })
   const initialTree = JSON.stringify(view.tree())
   assert.equal(initialTree.includes('"type":"Progress"'), false)
   assert.equal(initialTree.includes('"scroll":"x"'), false)
+  assert.ok(initialTree.includes('[主力]'))
   assert.ok(initialTree.includes('5h 100% (4h47m) · Mo 90% (9d)'))
   assert.ok(initialTree.includes('[ds-v4.1-flash]'))
   assert.ok(initialTree.includes('efforts: low · high* · max'))
+
+  await view.press({ text: '[主力]' })
+  assert.deepEqual(tierChanges, [{ providerId: 'opencode2', tier: 'standard' }])
 
   await view.press({ text: 'Qwen4-Max' })
   const updatedTree = JSON.stringify(view.tree())

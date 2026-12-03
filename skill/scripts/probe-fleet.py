@@ -180,6 +180,19 @@ def atomic_write_json(path: pathlib.Path, payload: Any) -> None:
     tmp.replace(path)
 
 
+VALID_TIERS = ("abundant", "standard", "scarce")
+
+
+def sanitize_tiers(raw: Any) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for pid, val in raw.items():
+        if isinstance(pid, str) and isinstance(val, str) and val in VALID_TIERS:
+            out[pid] = val
+    return out
+
+
 def sanitize_tripped(raw: Any, now_ms: int) -> dict[str, dict[str, Any]]:
     if not isinstance(raw, dict):
         return {}
@@ -218,6 +231,10 @@ def load_merged_policy(now_ms: int | None = None) -> dict[str, Any]:
         "trippedProviders": sanitize_tripped(
             override.get("trippedProviders", base.get("trippedProviders", {})), ts
         ),
+        "channelTiers": {
+            **sanitize_tiers(base.get("channelTiers")),
+            **sanitize_tiers(override.get("channelTiers")),
+        },
         "notes": {**(base.get("notes") or {}), **(override.get("notes") or {})},
     }
     return merged
@@ -239,6 +256,19 @@ def mutate_trip_state(provider_id: str, minutes: int | None, reason: str | None)
         }
     current["version"] = 1
     current["trippedProviders"] = tripped
+    atomic_write_json(USER_POLICY_FILE, current)
+
+
+def mutate_channel_tier(provider_id: str, tier: str) -> None:
+    if tier not in VALID_TIERS:
+        raise ValueError(f"Invalid tier `{tier}`; expected one of {VALID_TIERS}")
+    current = load_json(USER_POLICY_FILE, {})
+    if not isinstance(current, dict):
+        current = {}
+    tiers = sanitize_tiers(current.get("channelTiers"))
+    tiers[provider_id] = tier
+    current["version"] = 1
+    current["channelTiers"] = tiers
     atomic_write_json(USER_POLICY_FILE, current)
 
 
@@ -1113,6 +1143,7 @@ def probe_fleet(force_models: bool = False, refresh_usage: bool = False) -> dict
 
     disabled_set = set(policy.get("disabledProviders") or [])
     tripped_map = sanitize_tripped(policy.get("trippedProviders"), now_ms)
+    tier_map = sanitize_tiers(policy.get("channelTiers"))
     channels: list[dict[str, Any]] = []
 
     for spec in orca_specs:
@@ -1207,6 +1238,7 @@ def probe_fleet(force_models: bool = False, refresh_usage: bool = False) -> dict
         )
         eligible = enabled and watermark in ("GREEN", "HARVEST_SOON", "AMBER_THROTTLE", "UNMETERED")
         note = (policy.get("notes") or {}).get(pid)
+        tier = tier_map.get(pid, "standard")
 
         channels.append(
             {
@@ -1217,6 +1249,7 @@ def probe_fleet(force_models: bool = False, refresh_usage: bool = False) -> dict
                 "installed": installed,
                 "authenticated": authenticated,
                 "quotaExpected": quota_expected,
+                "tier": tier,
                 "enabledForOrchestration": eligible,
                 "planType": plan_type,
                 "statusError": status_error,
@@ -1291,6 +1324,7 @@ def probe_fleet(force_models: bool = False, refresh_usage: bool = False) -> dict
         )
         eligible = enabled and watermark in ("GREEN", "HARVEST_SOON", "AMBER_THROTTLE", "UNMETERED")
         note = (policy.get("notes") or {}).get(pid) or spec.get("budgetNote")
+        tier = tier_map.get(pid, "standard")
 
         channels.append(
             {
@@ -1301,6 +1335,7 @@ def probe_fleet(force_models: bool = False, refresh_usage: bool = False) -> dict
                 "installed": installed,
                 "authenticated": authenticated,
                 "quotaExpected": quota_expected,
+                "tier": tier,
                 "enabledForOrchestration": eligible,
                 "planType": plan_type,
                 "statusError": status_error,
@@ -1386,12 +1421,17 @@ def probe_fleet(force_models: bool = False, refresh_usage: bool = False) -> dict
 
 
 def format_markdown(state: dict[str, Any]) -> str:
+    tier_desc = {
+        "abundant": "ABUNDANT · Primary Pool",
+        "standard": "STANDARD · Balanced Pool",
+        "scarce": "SCARCE · Judge/Harvest Only",
+    }
     lines = [
         "### Live Fleet Quota, Models & Effort Snapshot",
         "",
         f"- **Policy**: Reserve floor `{state['policy']['reserveFloorPercent']}%` · Throttle warn `{state['policy']['throttleWarnUsedPercent']}%` · Harvest window `<={state['policy']['nearResetMinutes']}m`",
         "",
-        "| Channel | Plan / Status | Quota Remaining | Watermark | Top Models & Supported Efforts |",
+        "| Channel | Plan / Status | Quota Remaining | Tier & Watermark | Top Models & Supported Efforts |",
         "| :--- | :--- | :--- | :--- | :--- |",
     ]
     for c in state["channels"]:
@@ -1413,9 +1453,10 @@ def format_markdown(state: dict[str, Any]) -> str:
         m_str = "<br/>".join(
             f"`{m['id']}` ({','.join(m.get('efforts') or [])})" for m in rec_models
         ) or f"efforts: {','.join(c['efforts'])}"
+        t_lbl = tier_desc.get(c.get("tier") or "standard", "STANDARD · Balanced Pool")
         note_str = f"<br/>_{c['policyNote']}_" if c.get("policyNote") else ""
         lines.append(
-            f"| **{c['name']}** (`{c['id']}`) | `{c['planType'] or 'OK'}` | {q_str} | `{c['watermark']}`{note_str} | {m_str} |"
+            f"| **{c['name']}** (`{c['id']}`) | `{c['planType'] or 'OK'}` | {q_str} | **{t_lbl}**<br/>`{c['watermark']}`{note_str} | {m_str} |"
         )
     return "\n".join(lines)
 
@@ -1430,6 +1471,11 @@ def main() -> None:
         metavar="MODEL[#EFFORT]",
         help="Update ~/.config/opencode/opencode.jsonc active model/effort and reload opencode2.",
     )
+    parser.add_argument(
+        "--set-tier",
+        metavar="PROVIDER_ID:TIER",
+        help="Set capacity tier (`abundant`, `standard`, or `scarce`) for a provider in user-policy.json.",
+    )
     parser.add_argument("--trip", metavar="PROVIDER_ID", help="Trip circuit-breaker cooldown for a provider.")
     parser.add_argument("--trip-minutes", type=int, default=30, help="Cooldown duration in minutes (default: 30).")
     parser.add_argument("--trip-reason", default="429 usage limit", help="Reason recorded for circuit breaker.")
@@ -1440,6 +1486,11 @@ def main() -> None:
 
     if args.set_opencode_model:
         set_opencode2_active_model(args.set_opencode_model)
+    if args.set_tier:
+        if ":" not in args.set_tier:
+            raise SystemExit("--set-tier expects PROVIDER_ID:TIER (e.g. codex:scarce)")
+        p_id, t_val = args.set_tier.split(":", 1)
+        mutate_channel_tier(p_id.strip(), t_val.strip().lower())
     if args.trip:
         mutate_trip_state(args.trip.strip(), args.trip_minutes, args.trip_reason)
     if args.clear_trip:

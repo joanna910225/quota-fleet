@@ -32,25 +32,26 @@ When orchestrating multi-agent workflows across **Codex (GPT)**, **Antigravity (
 ```text
 Quota Fleet  9s ago                                      ↻   🔍   ⚙
 ┌──────────────────────────────────────────────────────────────────┐
-│ GPT · Codex  team · ×2                                   On [●] │
+│ GPT · Codex  [惜用] team · ×2                            On [●] │
 │ 5h 63% (3:07 PM) · Wk 76% (Wed)                                 │
 │ models: [gpt-6-astra] · gpt-6.2-sol · gpt-6.2-astra             │
 │ efforts: low* · medium · high · xhigh · max · ultra             │
 └──────────────────────────────────────────────────────────────────┘
 ┌──────────────────────────────────────────────────────────────────┐
-│ Gemini · Antigravity  AGY 1.5.22                         On [●] │
+│ Gemini · Antigravity  [主力] AGY 1.5.22                  On [●] │
 │ Gem: 5h 82% (15:05) · Wk 95% (Dec 10)                           │
 │ 3P:  5h 92% (15:30) · Wk 96% (Dec 10)                           │
 │ models: [g4-neon] · g4-carbon · g4-hydrogen  ▸1/2               │
 │ efforts: low · medium · high* · xhigh                           │
 └──────────────────────────────────────────────────────────────────┘
 ┌──────────────────────────────────────────────────────────────────┐
-│ OpenCode 2 · CMD  GOAT +$4.10                            On [●] │
+│ OpenCode 2 · CMD  [主力] GOAT +$4.10                     On [●] │
 │ 5h 98% (2h16m) · Wk 99% (6d) · Mo 90% (8d)                      │
 │ models: [ds-v4.1-flash] · Qwen3.8-Flash · Qwen3.8-Omni  ▸1/18   │
 │ efforts: low · high* · max                                      │
 └──────────────────────────────────────────────────────────────────┘
 ```
+- Click `[主力]` / `[标准]` / `[惜用]` on Row 1 to cycle a channel's **Capacity Tier** (`abundant` / `standard` / `scarce`) — Quota Fleet serves as the single source of truth so all orchestrator agents automatically adapt without hardcoding channel generosity in prompts.
 - Click any inline model name to inspect its exact supported `efforts:` (`*` marks the default effort); click `▸1/N` to cycle pages when a provider exposes many models.
 - Click `⚙` to adjust watermark sliders (`Reserve Floor %`, `Amber Throttle %`, `Harvest Window`) or register custom standalone CLIs.
 
@@ -154,6 +155,9 @@ python3 skill/scripts/probe-fleet.py --refresh-usage --json
 
 # Force re-scanning all CLI model catalogs
 python3 skill/scripts/probe-fleet.py --force-models --markdown
+
+# Set a channel's capacity tier (`abundant`, `standard`, or `scarce`)
+python3 skill/scripts/probe-fleet.py --set-tier codex:scarce --quick --json
 
 # Hot-switch OpenCode 2's active model + reasoning effort (~/.config/opencode/opencode.jsonc + reload)
 python3 skill/scripts/probe-fleet.py --set-opencode-model "deepseek/deepseek-v4-pro#high" --quick --json

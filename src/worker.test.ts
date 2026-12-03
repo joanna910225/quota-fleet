@@ -106,6 +106,10 @@ test('supports unmetered custom CLIs per user toggle, clamps policy values, and 
   const cleared = await worker.request('fleet.clearTrip', { providerId: 'codex' })
   assert.equal(cleared.channels.find((c) => c.id === 'codex')!.watermark, 'AMBER_THROTTLE')
 
+  const tiered = await worker.request('fleet.setChannelTier', { providerId: 'codex', tier: 'scarce' })
+  assert.equal(tiered.channels.find((c) => c.id === 'codex')!.tier, 'scarce')
+  assert.equal(tiered.policy.channelTiers?.codex, 'scarce')
+
   const paused = await worker.request('fleet.toggleChannel', { providerId: 'codex', enabled: false })
   assert.equal(paused.channels.find((channel) => channel.id === 'codex')!.watermark, 'DISABLED')
 

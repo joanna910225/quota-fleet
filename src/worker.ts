@@ -4,7 +4,7 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { ChannelState, CustomCliInput, FleetPolicy, FleetState, StatusBarTone, TripEntry } from './protocol'
+import type { CapacityTier, ChannelState, CustomCliInput, FleetPolicy, FleetState, StatusBarTone, TripEntry } from './protocol'
 
 const STORAGE_STATE_KEY = 'fleetState'
 const STORAGE_MOCK_KEY = 'mockFleetState'
@@ -27,6 +27,7 @@ function defaultEmptyState(): FleetState {
       nearResetMinutes: 30,
       disabledProviders: [],
       trippedProviders: {},
+      channelTiers: {},
       notes: {}
     },
     statusBar: {
@@ -43,6 +44,17 @@ function enqueueMutation<T>(operation: () => Promise<T>): Promise<T> {
   const result = mutationQueue.then(operation, operation)
   mutationQueue = result.then(() => undefined, () => undefined)
   return result
+}
+
+function sanitizeTiers(raw: Record<string, CapacityTier> | undefined): Record<string, CapacityTier> {
+  const out: Record<string, CapacityTier> = {}
+  if (!raw || typeof raw !== 'object') return out
+  for (const [pid, val] of Object.entries(raw)) {
+    if (val === 'abundant' || val === 'standard' || val === 'scarce') {
+      out[pid] = val
+    }
+  }
+  return out
 }
 
 function sanitizeTripped(raw: Record<string, TripEntry> | undefined, nowMs: number): Record<string, TripEntry> {
@@ -108,9 +120,11 @@ function recomputeDerivedState(base: FleetState): FleetState {
   }
 
   const trippedMap = sanitizeTripped(base.policy.trippedProviders, nowMs)
+  const tierMap = sanitizeTiers(base.policy.channelTiers)
   const policy: FleetPolicy = {
     ...base.policy,
-    trippedProviders: trippedMap
+    trippedProviders: trippedMap,
+    channelTiers: tierMap
   }
   const disabledSet = new Set(policy.disabledProviders)
   const reserveFloor = policy.reserveFloorPercent
@@ -119,10 +133,12 @@ function recomputeDerivedState(base: FleetState): FleetState {
   const maxAllowed = Math.max(5, 100 - reserveFloor)
 
   const channels: ChannelState[] = base.channels.map((ch) => {
+    const tier: CapacityTier = tierMap[ch.id] || ch.tier || 'standard'
+    const baseCh = { ...ch, tier }
     const enabled = !disabledSet.has(ch.id)
     if (!ch.authenticated) {
       return {
-        ...ch,
+        ...baseCh,
         enabledForOrchestration: false,
         watermark: 'INACTIVE',
         recommendation: 'Not signed in or credentials unavailable.'
@@ -130,7 +146,7 @@ function recomputeDerivedState(base: FleetState): FleetState {
     }
     if (!enabled) {
       return {
-        ...ch,
+        ...baseCh,
         enabledForOrchestration: false,
         watermark: 'DISABLED',
         recommendation: 'Paused by user policy toggle; excluded from orchestration.'
@@ -140,7 +156,7 @@ function recomputeDerivedState(base: FleetState): FleetState {
     if (tripInfo) {
       const mins = Math.max(1, Math.ceil((tripInfo.untilMs - nowMs) / 60_000))
       return {
-        ...ch,
+        ...baseCh,
         enabledForOrchestration: false,
         watermark: 'RED_RESERVED',
         recommendation: `Circuit breaker tripped (${tripInfo.reason}) — cooling down for ${mins}m.`
@@ -150,14 +166,14 @@ function recomputeDerivedState(base: FleetState): FleetState {
       const quotaExpected = ch.quotaExpected ?? true
       if (quotaExpected) {
         return {
-          ...ch,
+          ...baseCh,
           enabledForOrchestration: false,
           watermark: 'UNKNOWN_QUOTA',
           recommendation: 'Quota telemetry is unavailable; excluded from orchestration until verified.'
         }
       }
       return {
-        ...ch,
+        ...baseCh,
         enabledForOrchestration: true,
         watermark: 'UNMETERED',
         recommendation: 'Authenticated CLI without % telemetry — eligible per channel toggle (auto-trips on rate limit).'
@@ -174,7 +190,7 @@ function recomputeDerivedState(base: FleetState): FleetState {
 
     if (poolEntries.every(([, u]) => u >= maxAllowed)) {
       return {
-        ...ch,
+        ...baseCh,
         enabledForOrchestration: false,
         watermark: 'RED_RESERVED',
         recommendation: `Protected reserve reached (${worstUsed}% used, floor ${reserveFloor}% left). Reroute tasks.`
@@ -185,7 +201,7 @@ function recomputeDerivedState(base: FleetState): FleetState {
       const healthy = poolEntries.filter(([, u]) => u < maxAllowed).map(([p, u]) => `${p} (${100 - u}% left)`)
       const exhausted = poolEntries.filter(([, u]) => u >= maxAllowed).map(([p, u]) => `${p} (${100 - u}% left)`)
       return {
-        ...ch,
+        ...baseCh,
         enabledForOrchestration: true,
         watermark: 'AMBER_THROTTLE',
         recommendation: `Sub-pool reserve reached on ${exhausted.join(', ')} — route only to healthy sub-pool: ${healthy.join(', ')}.`
@@ -201,7 +217,7 @@ function recomputeDerivedState(base: FleetState): FleetState {
     )
     if (harvestWin) {
       return {
-        ...ch,
+        ...baseCh,
         enabledForOrchestration: true,
         watermark: 'HARVEST_SOON',
         recommendation: `${harvestWin.label} resets in ${harvestWin.minutesUntilReset}m (${harvestWin.remainingPercent}% left) — prioritize before reset!`
@@ -210,7 +226,7 @@ function recomputeDerivedState(base: FleetState): FleetState {
 
     if (worstUsed >= warnUsed) {
       return {
-        ...ch,
+        ...baseCh,
         enabledForOrchestration: true,
         watermark: 'AMBER_THROTTLE',
         recommendation: `Moderate usage (${worstUsed}% used). Reserve for Approve/Reject gates or lighter models.`
@@ -218,7 +234,7 @@ function recomputeDerivedState(base: FleetState): FleetState {
     }
 
     return {
-      ...ch,
+      ...baseCh,
       enabledForOrchestration: true,
       watermark: 'GREEN',
       recommendation: `Plenty of headroom (${100 - worstUsed}% remaining). Full flagship & high effort available.`
@@ -474,6 +490,47 @@ export default function activate(orca: OrcaWorkerApi): void {
       await atomicWriteJsonFile(userPolicyFile, diskPolicy)
       const mergedPolicy: FleetPolicy = {
         ...updatedPolicy,
+        trippedProviders: sanitizeTripped(
+          (diskPolicy.trippedProviders as Record<string, TripEntry> | undefined) ?? current.policy.trippedProviders,
+          Date.now()
+        )
+      }
+      const optimistic = recomputeDerivedState({ ...current, policy: mergedPolicy })
+      return saveAndBroadcast(orca, optimistic, false)
+    })
+  )
+
+  orca.panels.handle('fleet.setChannelTier', ({ providerId, tier }) =>
+    enqueueMutation(async () => {
+      const validTier: CapacityTier =
+        tier === 'abundant' || tier === 'scarce' || tier === 'standard' ? tier : 'standard'
+      const mocked = await orca.storage.get(STORAGE_MOCK_KEY)
+      const current = await loadCurrentState(orca)
+      const nextTiers: Record<string, CapacityTier> = {
+        ...sanitizeTiers(current.policy.channelTiers),
+        [providerId]: validTier
+      }
+      const updatedPolicy: FleetPolicy = {
+        ...current.policy,
+        channelTiers: nextTiers
+      }
+
+      if (mocked && typeof mocked === 'object') {
+        const next = recomputeDerivedState({ ...current, policy: updatedPolicy })
+        return saveAndBroadcast(orca, next, true)
+      }
+
+      const diskPolicy = await readJsonFile<Record<string, unknown>>(userPolicyFile, { version: 1 })
+      const diskTiers = {
+        ...sanitizeTiers(diskPolicy.channelTiers as Record<string, CapacityTier> | undefined),
+        [providerId]: validTier
+      }
+      diskPolicy.version = 1
+      diskPolicy.channelTiers = diskTiers
+      await atomicWriteJsonFile(userPolicyFile, diskPolicy)
+      const mergedPolicy: FleetPolicy = {
+        ...updatedPolicy,
+        channelTiers: nextTiers,
         trippedProviders: sanitizeTripped(
           (diskPolicy.trippedProviders as Record<string, TripEntry> | undefined) ?? current.policy.trippedProviders,
           Date.now()

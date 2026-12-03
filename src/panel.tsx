@@ -23,7 +23,7 @@ import {
   type OrcaNode,
   type PanelContext
 } from 'orca'
-import type { ChannelState, FleetState, ModelSpec, QuotaWindow } from './protocol'
+import type { CapacityTier, ChannelState, FleetState, ModelSpec, QuotaWindow } from './protocol'
 
 const MODELS_PER_PAGE = 3
 
@@ -141,6 +141,18 @@ function tinyModelName(channelId: string, fullId: string): string {
   return name
 }
 
+function tierLabel(tier: CapacityTier): string {
+  if (tier === 'abundant') return '主力'
+  if (tier === 'scarce') return '惜用'
+  return '标准'
+}
+
+function nextTier(tier: CapacityTier): CapacityTier {
+  if (tier === 'abundant') return 'standard'
+  if (tier === 'standard') return 'scarce'
+  return 'abundant'
+}
+
 function selectModelForChannel(channelId: string, modelId: string): void {
   update(selectedModelByChannel, (prev) => ({ ...prev, [channelId]: modelId }))
 }
@@ -179,6 +191,15 @@ async function refreshFleet(forceModels = false): Promise<void> {
 async function handleToggle(providerId: string, enabled: boolean): Promise<void> {
   try {
     const next = await plugin.request('fleet.toggleChannel', { providerId, enabled })
+    set(fleet, next)
+  } catch (err) {
+    set(errorBanner, err instanceof Error ? err.message : String(err))
+  }
+}
+
+async function handleCycleTier(providerId: string, tier: CapacityTier): Promise<void> {
+  try {
+    const next = await plugin.request('fleet.setChannelTier', { providerId, tier })
     set(fleet, next)
   } catch (err) {
     set(errorBanner, err instanceof Error ? err.message : String(err))
@@ -278,6 +299,7 @@ function renderHarnessRow(
   const activeModel = resolveSelectedModel(ch, selectedMap)
   const quotaLines = formatQuotaLines(ch)
   const planMeta = compactPlanMeta(ch)
+  const tier: CapacityTier = ch.tier || 'standard'
   const quotaTone =
     ch.watermark === 'RED_RESERVED'
       ? 'danger'
@@ -300,11 +322,10 @@ function renderHarnessRow(
           <Text size="xs" weight="semibold" truncate>
             {ch.name}
           </Text>
-          {planMeta ? (
-            <Text size="xs" muted truncate>
-              {planMeta}
-            </Text>
-          ) : null}
+          <Text size="xs" muted truncate>
+            <Link onPress={() => void handleCycleTier(ch.id, nextTier(tier))}>{`[${tierLabel(tier)}]`}</Link>
+            {planMeta ? ` ${planMeta}` : ''}
+          </Text>
           {isTripped ? (
             <Badge tone="danger">Cooldown</Badge>
           ) : ch.watermark === 'UNKNOWN_QUOTA' ? (
