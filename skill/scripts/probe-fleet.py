@@ -259,6 +259,21 @@ def mutate_trip_state(provider_id: str, minutes: int | None, reason: str | None)
     atomic_write_json(USER_POLICY_FILE, current)
 
 
+def mutate_channel_note(provider_id: str, note: str) -> None:
+    current = load_json(USER_POLICY_FILE, {})
+    if not isinstance(current, dict):
+        current = {}
+    notes = current.get("notes") if isinstance(current.get("notes"), dict) else {}
+    cleaned = note.strip()
+    if cleaned:
+        notes[provider_id] = cleaned
+    else:
+        notes.pop(provider_id, None)
+    current["version"] = 1
+    current["notes"] = notes
+    atomic_write_json(USER_POLICY_FILE, current)
+
+
 def mutate_channel_tier(provider_id: str, tier: str) -> None:
     if tier not in VALID_TIERS:
         raise ValueError(f"Invalid tier `{tier}`; expected one of {VALID_TIERS}")
@@ -1476,6 +1491,11 @@ def main() -> None:
         metavar="PROVIDER_ID:TIER",
         help="Set capacity tier (`abundant`, `standard`, or `scarce`) for a provider in user-policy.json.",
     )
+    parser.add_argument(
+        "--set-note",
+        metavar="PROVIDER_ID:NOTE",
+        help="Persist a concise empirical routing note for a provider in user-policy.json (empty clears).",
+    )
     parser.add_argument("--trip", metavar="PROVIDER_ID", help="Trip circuit-breaker cooldown for a provider.")
     parser.add_argument("--trip-minutes", type=int, default=30, help="Cooldown duration in minutes (default: 30).")
     parser.add_argument("--trip-reason", default="429 usage limit", help="Reason recorded for circuit breaker.")
@@ -1491,6 +1511,11 @@ def main() -> None:
             raise SystemExit("--set-tier expects PROVIDER_ID:TIER (e.g. codex:scarce)")
         p_id, t_val = args.set_tier.split(":", 1)
         mutate_channel_tier(p_id.strip(), t_val.strip().lower())
+    if args.set_note:
+        if ":" not in args.set_note:
+            raise SystemExit("--set-note expects PROVIDER_ID:NOTE")
+        p_id, n_val = args.set_note.split(":", 1)
+        mutate_channel_note(p_id.strip(), n_val)
     if args.trip:
         mutate_trip_state(args.trip.strip(), args.trip_minutes, args.trip_reason)
     if args.clear_trip:

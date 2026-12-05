@@ -1,7 +1,9 @@
 import importlib.util
 import json
 import pathlib
+import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT = pathlib.Path(__file__).with_name("probe-fleet.py")
 SPEC = importlib.util.spec_from_file_location("probe_fleet", SCRIPT)
@@ -174,6 +176,17 @@ class ProbeFleetTests(unittest.TestCase):
         self.assertIsNone(err)
         self.assertEqual(plan, "Pay-as-you-go Plan")
         self.assertEqual([w["key"] for w in windows], ["session", "weekly"])
+
+    def test_mutate_channel_note_sets_and_clears_routing_lesson(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            policy_path = pathlib.Path(tmpdir) / "user-policy.json"
+            with mock.patch.object(probe, "USER_POLICY_FILE", policy_path):
+                probe.mutate_channel_note("opencode2", "Great at multi-file tests; cap single file at 800 lines.")
+                saved = json.loads(policy_path.read_text(encoding="utf-8"))
+                self.assertIn("opencode2", saved["notes"])
+                probe.mutate_channel_note("opencode2", "   ")
+                cleared = json.loads(policy_path.read_text(encoding="utf-8"))
+                self.assertNotIn("opencode2", cleared["notes"])
 
     def test_sanitize_tiers_keeps_valid_tiers_only(self):
         cleaned = probe.sanitize_tiers(

@@ -136,9 +136,9 @@ ln -sfn ~/.agents/skills/quota-aware-orchestrator ~/.claude/skills/quota-aware-o
 
 ```markdown
 ## Pre-Task Quota-Aware Workflow Gate
-- Before executing any complex multi-step engineering plan or multi-agent orchestration, read and follow `~/.agents/skills/quota-aware-orchestrator/SKILL.md`.
-- Run `python3 ~/.agents/skills/quota-aware-orchestrator/scripts/probe-fleet.py --quick --markdown` first to inspect live active channels, user-configured capacity tiers (`ABUNDANT` / `STANDARD` / `SCARCE`), remaining window quotas, latest models, and supported reasoning efforts; present the workflow plan and wait for user approval before launching workers.
-- Re-check `probe-fleet.py --quick --json` between orchestration waves and reroute dynamically if a channel enters `AMBER_THROTTLE` or `RED_RESERVED`.
+- For L0 trivial edits (1–2 steps) or Q&A, execute directly; for L2 multi-worker orchestration, cross-module replans, or touching `SCARCE` pools, read and follow `~/.agents/skills/quota-aware-orchestrator/SKILL.md` (clarifying ambiguous requirements before dispatch).
+- Run `python3 ~/.agents/skills/quota-aware-orchestrator/scripts/probe-fleet.py --quick --markdown` first to inspect live channels, capacity tiers (`ABUNDANT` / `STANDARD` / `SCARCE`), remaining quotas, models, and efforts; select the matching topology (`Parallelization` / `Prompt Chaining` / `Evaluator-Optimizer` with max 2 review rounds) and wait for `Approve` before launching workers.
+- Re-check `probe-fleet.py --quick --json` between waves and reroute dynamically if a channel enters `AMBER_THROTTLE` or `RED_RESERVED`.
 ```
 
 ### 3. Invoking Across Agents
@@ -166,6 +166,9 @@ python3 skill/scripts/probe-fleet.py --force-models --markdown
 
 # Set a channel's capacity tier (`abundant`, `standard`, or `scarce`)
 python3 skill/scripts/probe-fleet.py --set-tier codex:scarce --quick --json
+
+# Persist a concise empirical routing lesson for future sessions (empty string clears)
+python3 skill/scripts/probe-fleet.py --set-note 'opencode2:Use #high for multi-file refactors' --quick --json
 
 # Hot-switch OpenCode 2's active model + reasoning effort (~/.config/opencode/opencode.jsonc + reload)
 python3 skill/scripts/probe-fleet.py --set-opencode-model "deepseek/deepseek-v4-pro#high" --quick --json
