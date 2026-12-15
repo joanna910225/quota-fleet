@@ -10,6 +10,8 @@ export type WatermarkState =
 
 export type CapacityTier = 'abundant' | 'standard' | 'scarce'
 
+export type PaceMode = 'HAMMER' | 'PUSH' | 'BALANCED' | 'CONSERVE'
+
 export type StatusBarTone = 'neutral' | 'accent' | 'success' | 'warning' | 'danger'
 
 export type QuotaWindow = {
@@ -21,6 +23,14 @@ export type QuotaWindow = {
   resetsAtMs: number | null
   resetDescription: string
   minutesUntilReset: number | null
+  windowMinutes?: number | null
+  pace?: number | null
+  paceMode?: PaceMode | null
+}
+
+export type PoolPaceSummary = {
+  pace: number
+  paceMode: PaceMode
 }
 
 export type ModelSpec = {
@@ -46,6 +56,9 @@ export type ChannelState = {
   planType: string | null
   statusError: string | null
   windows: QuotaWindow[]
+  pace?: number | null
+  paceMode?: PaceMode | null
+  poolPaces?: Record<string, PoolPaceSummary>
   resetCredits: number
   watermark: WatermarkState
   recommendation: string

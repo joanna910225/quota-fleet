@@ -1,7 +1,7 @@
 ---
 name: quota-aware-orchestrator
 description: >-
-  Live subscription quota, capacity-tier, topology, model, and reasoning-effort planner for
+  Live subscription quota, burn-pace, capacity-tier, topology, model, and reasoning-effort planner for
   multi-step or multi-agent work. Activate BEFORE starting any complex multi-step task, architectural
   review/replan, or multi-agent orchestration, and between orchestration waves to adapt dynamically.
 ---
@@ -9,8 +9,8 @@ description: >-
 # Quota-Aware Orchestrator
 
 Quota Fleet is the **single source of truth** for active channels, remaining window percentages,
-user-configured capacity tiers (`abundant` / `standard` / `scarce`), empirical routing notes, live
-models, and supported reasoning efforts. Never hardcode static model lists or provider generosity.
+time-elapsed burn pacing (`pace` & `paceMode`), user-configured capacity tiers (`abundant` / `standard` / `scarce`),
+empirical routing notes, live models, and supported reasoning efforts. Never hardcode static model lists or provider generosity.
 
 ## 1. Scope Triage & Clarify First (`Routing` + `Human-in-the-Loop`)
 
@@ -20,17 +20,23 @@ models, and supported reasoning efforts. Never hardcode static model lists or pr
    - **L1 Bounded Solo** *(moderate single-module work, zero external workers, no `SCARCE` pool)*: Silently verify `~/.cache/quota-fleet/fleet-state.json` headroom and execute with local checks.
    - **L2 Full Orchestration Gate** *(multi-worker dispatch, cross-module/architectural replan, or touching a `SCARCE` pool)*: Run Section 2 in full and wait for the user's explicit **`Approve` / `Revise` / `Reject`** decision.
 
-## 2. Pre-Task Gate: Quota × Tier × Topology (`L2`)
+## 2. Pre-Task Gate: Quota × Pace × Tier × Topology (`L2`)
 
 1. **Probe live state (0 model tokens)**:
    ```sh
    python3 ~/.agents/skills/quota-aware-orchestrator/scripts/probe-fleet.py --quick --markdown
    ```
    *(Use `--refresh-usage` for uncached CLI usage, `--force-models` after CLI updates, or read `~/.cache/quota-fleet/fleet-state.json` for full JSON).* Exclude `INACTIVE`, `DISABLED`, `UNKNOWN_QUOTA`, and `RED_RESERVED`.
-2. **Assign channels by `Tier × Watermark`** (plus any channel `policyNote`):
-   - **`ABUNDANT` (`主力` Primary Pool) + `GREEN` / `UNMETERED`**: Primary workhorse for orchestration, multi-file coding, long drafting, exploration, and standard cross-family reviews. *(For dual-pool providers like Antigravity's Gemini vs Claude/3P, prefer the higher-headroom sub-pool.)*
-   - **`STANDARD` (`标准` Balanced Pool) + `GREEN` / `UNMETERED`**: Bounded implementation, targeted tasks, and routine reviews.
-   - **`SCARCE` (`惜用` Protected Pool) + `GREEN`**: Reserve strictly for concise final `Approve/Reject` tie-breakers on high-risk decisions — **except** during `HARVEST_SOON` (`<= nearResetMinutes` to reset), where expiring headroom should be prioritized before reset.
+2. **Assign channels & effort by `Tier × Watermark × Pace`** (plus any channel `policyNote`):
+   - **Capacity Tiers**:
+     - **`ABUNDANT` (`主力` Primary Pool) + `GREEN` / `UNMETERED`**: Primary workhorse for orchestration, multi-file coding, long drafting, exploration, and standard cross-family reviews. *(For dual-pool providers like Antigravity's Gemini vs Claude/3P, prefer the higher-pace/higher-headroom sub-pool.)*
+     - **`STANDARD` (`标准` Balanced Pool) + `GREEN` / `UNMETERED`**: Bounded implementation, targeted tasks, and routine reviews.
+     - **`SCARCE` (`惜用` Protected Pool) + `GREEN`**: Reserve strictly for concise final `Approve/Reject` tie-breakers on high-risk decisions — **except** during `HARVEST_SOON` (`<= nearResetMinutes`) or late-cycle `HAMMER` (`pace >= 2.0x` with `<= 24h` to reset), where expiring surplus should be harvested before reset.
+   - **Time-Elapsed Burn Pace (`pace = remainingQuotaFrac / remainingTimeFrac`)**:
+     - **`HAMMER` (`>= 2.0x` / `猛用`)**: 2×+ more quota left than time left — route heavy tasks here first and upgrade effort (`high` / `xhigh` / `max`) so expiring headroom isn't wasted.
+     - **`PUSH` (`1.25x–1.99x` / `充裕`)**: Ahead of clock — comfortable surplus for flagship models and `high` effort.
+     - **`BALANCED` (`0.85x–1.24x`)**: On pace with clock — apply normal tier and default effort.
+     - **`CONSERVE` (`< 0.85x` / `省用`)**: Burning faster than clock — step down effort by 1 notch, cap concurrency (`<= 2`), or shift to a higher-pace pool *even before* static `AMBER_THROTTLE` (`50%`) triggers.
    - **OpenCode 2 (`--agent opencode2`) config switch**: Set active model & effort before launch via `probe-fleet.py --set-opencode-model "<model_id>#<effort>" --quick --json`, then start `--agent opencode2` without `--model`.
 3. **Select orchestration topology by `Task Shape × Watermark`**:
    - **`Parallelization` (Independent Subtasks / Multi-Angle Reviews)**: Cap concurrency by watermark (`GREEN`: max 3–4 parallel workers; `AMBER_THROTTLE`: max 2 or serialize). If one branch fails, retry or degrade *only* the failed branch — never re-run succeeded branches.

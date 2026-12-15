@@ -207,6 +207,48 @@ class ProbeFleetTests(unittest.TestCase):
         self.assertEqual(probe.parse_json_object("{bad"), {})
         self.assertEqual(probe.parse_json_object("[]"), {})
 
+    def test_burn_pace_hammer_conserve_and_short_window_brake(self):
+        # 1. OpenCode 2 GOAT style: 5h untouched (1.02x), Weekly 97% left with 3d 6h left (2.09x HAMMER), Monthly 99% left with 27d left (1.10x)
+        wins = [
+            {"key": "session", "label": "5h Window", "pool": "default", "usedPercent": 0, "remainingPercent": 100, "minutesUntilReset": 293, "windowMinutes": 300},
+            {"key": "weekly", "label": "Weekly", "pool": "default", "usedPercent": 3, "remainingPercent": 97, "minutesUntilReset": 4680, "windowMinutes": 10080},
+            {"key": "monthly", "label": "Monthly Plan", "pool": "default", "usedPercent": 1, "remainingPercent": 99, "minutesUntilReset": 38880, "windowMinutes": 43200},
+        ]
+        _, ch_pace, ch_mode, _ = probe.compute_channel_pace(wins, 20)
+        self.assertEqual(ch_mode, "HAMMER")
+        self.assertAlmostEqual(ch_pace, 2.09, places=2)
+
+        # 2. Idle 5h near reset (60m left, 100% remaining -> 5.0x) must NOT promote channel to HAMMER when Weekly is 1.00x BALANCED
+        idle_short = [
+            {"key": "session", "label": "5h Session", "pool": "default", "usedPercent": 0, "remainingPercent": 100, "minutesUntilReset": 60, "windowMinutes": 300},
+            {"key": "weekly", "label": "Weekly", "pool": "default", "usedPercent": 0, "remainingPercent": 100, "minutesUntilReset": 10075, "windowMinutes": 10080},
+        ]
+        _, idle_pace, idle_mode, _ = probe.compute_channel_pace(idle_short, 20)
+        self.assertEqual(idle_mode, "BALANCED")
+        self.assertAlmostEqual(idle_pace, 1.0, places=2)
+
+        # 3. Fast 5h burn (35% used in first 20m -> 0.70x CONSERVE) acts as brake even when Weekly is 1.58x PUSH
+        fast_short = [
+            {"key": "session", "label": "5h Session", "pool": "default", "usedPercent": 35, "remainingPercent": 65, "minutesUntilReset": 280, "windowMinutes": 300},
+            {"key": "weekly", "label": "Weekly", "pool": "default", "usedPercent": 10, "remainingPercent": 90, "minutesUntilReset": 5760, "windowMinutes": 10080},
+        ]
+        _, brake_pace, brake_mode, _ = probe.compute_channel_pace(fast_short, 20)
+        self.assertEqual(brake_mode, "CONSERVE")
+        self.assertAlmostEqual(brake_pace, 0.70, places=2)
+        wm_brake, rec_brake = probe.compute_watermark(True, True, fast_short, {"reserveFloorPercent": 20})
+        self.assertEqual(wm_brake, "GREEN")
+        self.assertIn("CONSERVE", rec_brake)
+
+        # 4. Day-6 surplus (55% used / 45% left with 1d left -> 3.15x HAMMER) waives static 50% AMBER_THROTTLE
+        late_surplus = [
+            {"key": "weekly", "label": "Weekly", "pool": "default", "usedPercent": 55, "remainingPercent": 45, "minutesUntilReset": 1440, "windowMinutes": 10080},
+        ]
+        wm_late, rec_late = probe.compute_watermark(
+            True, True, late_surplus, {"reserveFloorPercent": 20, "throttleWarnUsedPercent": 50}
+        )
+        self.assertEqual(wm_late, "GREEN")
+        self.assertIn("HAMMER", rec_late)
+
 
 if __name__ == "__main__":
     unittest.main()

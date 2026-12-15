@@ -14,10 +14,10 @@ When orchestrating multi-agent workflows across **Codex (GPT)**, **Antigravity (
 2. **Hardcoded, stale model names**: Static prompts hardcode yesterday's model IDs or unsupported `--effort` flags.
 
 **Quota Fleet** solves both with **zero model tokens consumed**:
-- **In Orca's UI**: A live status-bar pill (`GPT 63% · AGY 82% · OC2 90%`) and a compact, bar-free sidebar panel (`Cmd+Shift+Y`) showing exact remaining percentages, reset times, clickable single-line model lists, and per-model supported reasoning efforts.
-- **In Agent Workflows**: A shared `probe-fleet.py` engine and `quota-aware-orchestrator` skill that agents run before planning complex tasks and between orchestration waves to route, step down, harvest near-reset windows, or trip 429 cooldowns automatically.
+- **In Orca's UI**: A live status-bar pill (`GPT 63% · AGY 82% · OC2 90%`) and a compact, bar-free sidebar panel (`Cmd+Shift+Y`) showing exact remaining percentages, reset times, **time-elapsed burn pacing (`Pace`, e.g. `2.1x` / `猛用`)**, clickable single-line model lists, and per-model supported reasoning efforts.
+- **In Agent Workflows**: A shared `probe-fleet.py` engine and `quota-aware-orchestrator` skill that agents run before planning complex tasks and between orchestration waves to route by **`Tier × Watermark × Pace`**, step down early on fast burn (`CONSERVE`), harvest expiring surplus (`HAMMER` / `HARVEST_SOON`), or trip 429 cooldowns automatically.
 
-> **中文速览**：Quota Fleet 是专为 Orca 打造的 **0 Token 实时订阅额度监控插件 + 多智能体动态编排技能（Skill）**。支持在状态栏与极简侧边栏（`⌘⇧Y`，无冗余进度条、单行点击模型联动显示对应 `efforts`）实时查看 **GPT (Codex)**、**Gemini / Claude (Antigravity 双独立子池)** 与 **OpenCode 2 (CommandCode GOAT 订阅)** 的剩余百分比与重置时间，并让协调器 Agent 在每次派活前自动按实时余量与惜用策略选型。
+> **中文速览**：Quota Fleet 是专为 Orca 打造的 **0 Token 实时订阅额度与时间流速比（Pace）监控插件 + 多智能体动态编排技能（Skill）**。支持在状态栏与极简侧边栏（`⌘⇧Y`，无冗余进度条、单行点击模型联动显示对应 `efforts`）实时查看 **GPT (Codex)**、**Gemini / Claude (Antigravity 双独立子池)** 与 **OpenCode 2 (CommandCode GOAT 订阅)** 的剩余百分比、重置时间与 **时间流速比（`Pace = 剩余额度占比 / 剩余时间占比`：`猛用` / `充裕` / `省用`）**，并让协调器 Agent 在派活前按实时余量、流速与惜用分级自动选型。
 
 ---
 
@@ -28,25 +28,25 @@ When orchestrating multi-agent workflows across **Codex (GPT)**, **Antigravity (
 ⚡ GPT 63% · AGY 82% · OC2 90%
 ```
 
-**Sidebar Panel (`Cmd+Shift+Y` / `Ctrl+Shift+Y`)** — *bar-free 1–2 line percentages + clickable inline models & dynamic efforts*:
+**Sidebar Panel (`Cmd+Shift+Y` / `Ctrl+Shift+Y`)** — *bar-free 1–2 line percentages + inline burn pace + clickable models & dynamic efforts*:
 ```text
 Quota Fleet  9s ago                                      ↻   🔍   ⚙
 ┌──────────────────────────────────────────────────────────────────┐
 │ GPT · Codex  [惜用] team · ×2                            On [●] │
-│ 5h 63% (3:07 PM) · Wk 76% (Wed)                                 │
+│ 5h 97% (3:07 PM) · Wk 82% (Wed) · 1.0x                          │
 │ models: [gpt-6-astra] · gpt-6.2-sol · gpt-6.2-astra             │
 │ efforts: low* · medium · high · xhigh · max · ultra             │
 └──────────────────────────────────────────────────────────────────┘
 ┌──────────────────────────────────────────────────────────────────┐
-│ Gemini · Antigravity  [主力] AGY 1.5.22                  On [●] │
-│ Gem: 5h 82% (15:05) · Wk 95% (Dec 10)                           │
-│ 3P:  5h 92% (15:30) · Wk 96% (Dec 10)                           │
+│ Gemini · Antigravity  [主力] 1.5.22                      On [●] │
+│ Gem: 5h 92% (15:05) · Wk 98% (Dec 22) · 1.0x                    │
+│ 3P:  5h 92% (15:30) · Wk 96% (Dec 22) · 1.0x                    │
 │ models: [g4-neon] · g4-carbon · g4-hydrogen  ▸1/2               │
 │ efforts: low · medium · high* · xhigh                           │
 └──────────────────────────────────────────────────────────────────┘
 ┌──────────────────────────────────────────────────────────────────┐
-│ OpenCode 2 · CMD  [主力] GOAT +$4.10                     On [●] │
-│ 5h 98% (2h16m) · Wk 99% (6d) · Mo 90% (8d)                      │
+│ OpenCode 2 · CMD  [主力] GOAT · +$4.65  [猛用]           On [●] │
+│ 5h 100% (4h53m) · Wk 97% (3d) · Mo 99% (27d) · 2.1x             │
 │ models: [ds-v4.1-flash] · Qwen3.8-Flash · Qwen3.8-Omni  ▸1/18   │
 │ efforts: low · high* · max                                      │
 └──────────────────────────────────────────────────────────────────┘
@@ -92,13 +92,22 @@ flowchart LR
   K --> G4["RED_RESERVED / Cooldown: Hard stop & reroute"]
 ```
 
-### Watermark States
-- **`GREEN`**: Remaining quota is comfortably above warning thresholds.
+### Watermark States & Time-Elapsed Burn Pacing (`Pace`)
+
+#### Watermark States (Volume Guards)
+- **`GREEN`**: Remaining quota is comfortably above warning thresholds (or high usage late in the cycle is ahead of clock in `PUSH` / `HAMMER` pace).
 - **`HARVEST_SOON`**: Window resets within `nearResetMinutes` (default `30m`) and still has usable headroom above the reserve floor — prioritize heavy reasoning before it expires.
-- **`AMBER_THROTTLE`**: Usage reached `throttleWarnUsedPercent` (default `50%` used), **or** one sub-pool of a multi-pool provider (e.g. Antigravity *Gemini*) hit reserve while another sub-pool (*Claude/3P*) remains healthy.
+- **`AMBER_THROTTLE`**: Usage reached `throttleWarnUsedPercent` (default `50%` used) without surplus time pace, **or** one sub-pool of a multi-pool provider (e.g. Antigravity *Gemini*) hit reserve while another sub-pool (*Claude/3P*) remains healthy.
 - **`RED_RESERVED`**: Usage hit `100 - reserveFloorPercent` (default `20%` left untouched for interactive chat) across all pools, or a 429 circuit-breaker cooldown (`--trip`) is active. Excluded from automatic dispatch.
 - **`UNKNOWN_QUOTA`**: A metered channel's telemetry probe failed or timed out. Conservatively excluded from automatic dispatch until refreshed.
 - **`UNMETERED`**: An authenticated custom CLI without a `%` telemetry endpoint, explicitly enabled by the user's channel toggle.
+
+#### Burn Pacing (`Pace = remainingQuotaFrac / remainingTimeFrac`)
+Inspired by QuotaMax's time-elapsed burn pacing, every quota window and sub-pool computes how its remaining quota compares against remaining clock time before reset (with short `5h` windows acting as a rate-limit brake over sustained `Weekly` / `Monthly` budgets):
+- **`HAMMER` (`>= 2.0x` · `猛用`)**: Remaining quota fraction is **2×+** remaining time fraction (e.g. `97%` Weekly left with `3d` to reset = `2.1x`, or `45%` left on Day 6 = `3.1x`). Prioritize heavy workloads and `high`/`xhigh`/`max` effort before surplus expires.
+- **`PUSH` (`1.25x–1.99x` · `充裕`)**: Ahead of clock — comfortable surplus headroom for flagship models and `high` effort.
+- **`BALANCED` (`0.85x–1.24x`)**: Tracking the clock sustainably (quiet inline ratio `· 1.0x`, no header badge).
+- **`CONSERVE` (`< 0.85x` · `省用`)**: Burning faster than the clock (e.g. `35%` of a `5h` window burned in the first `20m` = `0.7x`). Surfaces an early warning badge and steps down effort/concurrency even before static `50%` usage is reached.
 
 ---
 

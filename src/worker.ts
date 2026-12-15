@@ -4,6 +4,7 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
+import { computeChannelPace, formatPaceShort } from './pace'
 import type { CapacityTier, ChannelState, CustomCliInput, FleetPolicy, FleetState, StatusBarTone, TripEntry } from './protocol'
 
 const STORAGE_STATE_KEY = 'fleetState'
@@ -44,6 +45,21 @@ function enqueueMutation<T>(operation: () => Promise<T>): Promise<T> {
   const result = mutationQueue.then(operation, operation)
   mutationQueue = result.then(() => undefined, () => undefined)
   return result
+}
+
+function shortTooltipWindowLabel(raw: string): string {
+  return raw
+    .replace(/^5h (Session|Window)$/i, '5h')
+    .replace(/^Weekly$/i, 'Wk')
+    .replace(/^Monthly( Plan)?$/i, 'Mo')
+    .replace(/^Gemini 5h$/i, 'Gem5h')
+    .replace(/^Gemini Weekly$/i, 'GemWk')
+    .replace(/^Claude\/3P 5h$/i, '3P5h')
+    .replace(/^Claude\/3P Weekly$/i, '3PWk')
+}
+
+function clampTooltip(raw: string, maxLen = 250): string {
+  return raw.length <= maxLen ? raw : `${raw.slice(0, maxLen - 1)}…`
 }
 
 function sanitizeTiers(raw: Record<string, CapacityTier> | undefined): Record<string, CapacityTier> {
@@ -134,7 +150,8 @@ function recomputeDerivedState(base: FleetState): FleetState {
 
   const channels: ChannelState[] = base.channels.map((ch) => {
     const tier: CapacityTier = tierMap[ch.id] || ch.tier || 'standard'
-    const baseCh = { ...ch, tier }
+    const { windows, pace, paceMode, poolPaces } = computeChannelPace(ch.windows, reserveFloor)
+    const baseCh: ChannelState = { ...ch, tier, windows, pace, paceMode, poolPaces }
     const enabled = !disabledSet.has(ch.id)
     if (!ch.authenticated) {
       return {
@@ -162,7 +179,7 @@ function recomputeDerivedState(base: FleetState): FleetState {
         recommendation: `Circuit breaker tripped (${tripInfo.reason}) — cooling down for ${mins}m.`
       }
     }
-    if (ch.windows.length === 0) {
+    if (windows.length === 0) {
       const quotaExpected = ch.quotaExpected ?? true
       if (quotaExpected) {
         return {
@@ -181,7 +198,7 @@ function recomputeDerivedState(base: FleetState): FleetState {
     }
 
     const poolWorsts: Record<string, number> = {}
-    for (const w of ch.windows) {
+    for (const w of windows) {
       const pool = w.pool || 'default'
       poolWorsts[pool] = Math.max(poolWorsts[pool] ?? 0, w.usedPercent)
     }
@@ -208,7 +225,7 @@ function recomputeDerivedState(base: FleetState): FleetState {
       }
     }
 
-    const harvestWin = ch.windows.find(
+    const harvestWin = windows.find(
       (w) =>
         w.minutesUntilReset !== null &&
         w.minutesUntilReset <= nearResetMin &&
@@ -224,12 +241,43 @@ function recomputeDerivedState(base: FleetState): FleetState {
       }
     }
 
-    if (worstUsed >= warnUsed) {
+    const poolPaceValues = Object.values(poolPaces)
+    const paceWaivesWarn =
+      poolPaceValues.length > 0 &&
+      poolPaceValues.every((info) => info.paceMode === 'HAMMER' || info.paceMode === 'PUSH')
+    if (worstUsed >= warnUsed && !paceWaivesWarn) {
+      const paceHint = pace !== null && paceMode ? ` (pace ${pace.toFixed(2)}x ${paceMode})` : ''
       return {
         ...baseCh,
         enabledForOrchestration: true,
         watermark: 'AMBER_THROTTLE',
-        recommendation: `Moderate usage (${worstUsed}% used). Reserve for Approve/Reject gates or lighter models.`
+        recommendation: `Moderate usage (${worstUsed}% used${paceHint}). Reserve for Approve/Reject gates or lighter models.`
+      }
+    }
+
+    const remPct = 100 - worstUsed
+    if (pace !== null && paceMode === 'HAMMER') {
+      return {
+        ...baseCh,
+        enabledForOrchestration: true,
+        watermark: 'GREEN',
+        recommendation: `Surplus pace (${pace.toFixed(2)}x HAMMER, ${remPct}% remaining) — prioritize heavy tasks & high/max effort before reset.`
+      }
+    }
+    if (pace !== null && paceMode === 'PUSH') {
+      return {
+        ...baseCh,
+        enabledForOrchestration: true,
+        watermark: 'GREEN',
+        recommendation: `Ahead of pace (${pace.toFixed(2)}x PUSH, ${remPct}% remaining) — surplus headroom for flagship & high effort.`
+      }
+    }
+    if (pace !== null && paceMode === 'CONSERVE') {
+      return {
+        ...baseCh,
+        enabledForOrchestration: true,
+        watermark: 'GREEN',
+        recommendation: `Fast burn (${pace.toFixed(2)}x CONSERVE, ${remPct}% remaining) — burning ahead of clock; step down effort or concurrency.`
       }
     }
 
@@ -237,7 +285,7 @@ function recomputeDerivedState(base: FleetState): FleetState {
       ...baseCh,
       enabledForOrchestration: true,
       watermark: 'GREEN',
-      recommendation: `Plenty of headroom (${100 - worstUsed}% remaining). Full flagship & high effort available.`
+      recommendation: `Plenty of headroom (${remPct}% remaining). Full flagship & high effort available.`
     }
   })
 
@@ -265,20 +313,24 @@ function recomputeDerivedState(base: FleetState): FleetState {
   const text = parts.length > 0 ? parts.slice(0, 4).join(' · ') : 'Quota: Paused / None'
   if (parts.length === 0) tone = 'neutral'
 
-  const tooltip =
+  const tooltip = clampTooltip(
     active
       .map((c) => {
-        if (trippedMap[c.id]) return `${c.name}: Cooldown (${trippedMap[c.id].reason})`
+        if (trippedMap[c.id]) return `${c.shortLabel}: Cooldown`
         if (c.windows.length > 0) {
-          return `${c.name}: ${c.windows
-            .map((w) => `${w.label} ${w.remainingPercent}% left${w.resetDescription ? ` (${w.resetDescription})` : ''}`)
-            .join(', ')}`
+          const paceTag =
+            typeof c.pace === 'number' && c.paceMode
+              ? ` (${formatPaceShort(c.pace)}${c.paceMode !== 'BALANCED' ? ` ${c.paceMode}` : ''})`
+              : ''
+          const wins = c.windows.map((w) => `${shortTooltipWindowLabel(w.label)} ${w.remainingPercent}%`).join(', ')
+          return `${c.shortLabel}: ${wins}${paceTag}`
         }
-        if (c.watermark === 'UNMETERED') return `${c.name}: Ready (no % API)`
-        if (c.watermark === 'UNKNOWN_QUOTA') return `${c.name}: Quota telemetry unavailable`
-        return `${c.name}: Paused`
+        if (c.watermark === 'UNMETERED') return `${c.shortLabel}: Ready`
+        if (c.watermark === 'UNKNOWN_QUOTA') return `${c.shortLabel}: Quota telemetry unavailable`
+        return `${c.shortLabel}: Paused`
       })
       .join(' | ') || 'Click to inspect AI provider quotas'
+  )
 
   return {
     ...base,

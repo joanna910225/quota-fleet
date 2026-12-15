@@ -227,3 +227,68 @@ test('keeps cached data ineligible after a probe failure until a successful refr
   assert.equal(state.channels.find((channel) => channel.id === 'codex')!.watermark, 'UNKNOWN_QUOTA')
   await worker.deactivate()
 })
+
+test('computes burn pace modes, short-window brakes, and late-cycle throttle waivers', async () => {
+  const fleet = seededFleet()
+  fleet.channels = [
+    {
+      ...fleet.channels[0],
+      id: 'opencode2',
+      name: 'OpenCode 2 · CMD',
+      shortLabel: 'OC2',
+      windows: [
+        {
+          key: 'session',
+          label: '5h Window',
+          pool: 'default',
+          usedPercent: 35,
+          remainingPercent: 65,
+          resetsAtMs: null,
+          resetDescription: 'in 4h 40m',
+          minutesUntilReset: 280
+        },
+        {
+          key: 'weekly',
+          label: 'Weekly',
+          pool: 'default',
+          usedPercent: 10,
+          remainingPercent: 90,
+          resetsAtMs: null,
+          resetDescription: 'in 4d',
+          minutesUntilReset: 5760
+        }
+      ]
+    },
+    {
+      ...fleet.channels[0],
+      id: 'codex',
+      name: 'GPT · Codex',
+      shortLabel: 'GPT',
+      windows: [
+        {
+          key: 'weekly',
+          label: 'Weekly',
+          pool: 'default',
+          usedPercent: 55,
+          remainingPercent: 45,
+          resetsAtMs: null,
+          resetDescription: 'in 1d',
+          minutesUntilReset: 1440
+        }
+      ]
+    }
+  ]
+  const host = mockHost({ storage: { mockFleetState: fleet as unknown as import('orca/host').JsonValue } })
+  const worker = await mountWorker(main, { host })
+  const state = await worker.request('fleet.get')
+  const oc2 = state.channels.find((c) => c.id === 'opencode2')!
+  const codex = state.channels.find((c) => c.id === 'codex')!
+  assert.equal(oc2.paceMode, 'CONSERVE')
+  assert.equal(oc2.pace, 0.7)
+  assert.match(oc2.recommendation, /CONSERVE/)
+  assert.equal(codex.paceMode, 'HAMMER')
+  assert.equal(codex.pace, 3.15)
+  assert.equal(codex.watermark, 'GREEN')
+  assert.match(codex.recommendation, /HAMMER/)
+  await worker.deactivate()
+})

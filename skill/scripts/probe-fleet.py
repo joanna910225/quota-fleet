@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import math
 import os
 import pathlib
 import re
@@ -645,6 +646,7 @@ def parse_agy_usage_json(raw: str, now_ms: int) -> tuple[list[dict[str, Any]], s
             used = max(0, min(100, 100 - rem))
             wtype = str(b.get("window") or "")
             wlabel = "5h" if wtype == "5h" else ("Weekly" if wtype == "weekly" else wtype.title() or "Window")
+            win_mins = 300 if wtype == "5h" else (10080 if wtype == "weekly" else (43200 if wtype == "monthly" else None))
             resets_ms, desc, mins_left = parse_iso_reset(b.get("reset_time"), now_ms)
             windows.append(
                 {
@@ -656,6 +658,7 @@ def parse_agy_usage_json(raw: str, now_ms: int) -> tuple[list[dict[str, Any]], s
                     "resetsAtMs": resets_ms,
                     "resetDescription": desc,
                     "minutesUntilReset": mins_left,
+                    "windowMinutes": win_mins,
                 }
             )
 
@@ -737,6 +740,7 @@ def parse_cmd_usage_text(raw: str, now_ms: int) -> tuple[list[dict[str, Any]], s
                 "resetsAtMs": (now_ms + mins * 60_000) if mins is not None else None,
                 "resetDescription": f"in {dur_str}" if dur_str else "",
                 "minutesUntilReset": mins,
+                "windowMinutes": 300,
             }
         )
 
@@ -759,6 +763,7 @@ def parse_cmd_usage_text(raw: str, now_ms: int) -> tuple[list[dict[str, Any]], s
                 "resetsAtMs": (now_ms + mins * 60_000) if mins is not None else None,
                 "resetDescription": f"in {dur_str}" if dur_str else "",
                 "minutesUntilReset": mins,
+                "windowMinutes": 10080,
             }
         )
 
@@ -779,6 +784,7 @@ def parse_cmd_usage_text(raw: str, now_ms: int) -> tuple[list[dict[str, Any]], s
                 "resetsAtMs": (now_ms + mins * 60_000) if mins is not None else None,
                 "resetDescription": f"in {renew_str}" if renew_str else "",
                 "minutesUntilReset": mins,
+                "windowMinutes": 43200,
             }
         )
 
@@ -1007,6 +1013,7 @@ def parse_custom_cli_models(
 def extract_windows(rl_entry: dict[str, Any] | None, now_ms: int) -> list[dict[str, Any]]:
     if not isinstance(rl_entry, dict):
         return []
+    default_durations = {"session": 300, "weekly": 10080, "monthly": 43200}
     windows: list[dict[str, Any]] = []
     for key, label in (("session", "5h Session"), ("weekly", "Weekly"), ("monthly", "Monthly")):
         w = rl_entry.get(key)
@@ -1022,6 +1029,12 @@ def extract_windows(rl_entry: dict[str, Any] | None, now_ms: int) -> list[dict[s
             if isinstance(resets_at, (int, float))
             else None
         )
+        raw_wm = w.get("windowMinutes")
+        win_mins = (
+            int(round(float(raw_wm)))
+            if isinstance(raw_wm, (int, float)) and raw_wm > 0
+            else default_durations.get(key)
+        )
         windows.append(
             {
                 "key": key,
@@ -1032,9 +1045,132 @@ def extract_windows(rl_entry: dict[str, Any] | None, now_ms: int) -> list[dict[s
                 "resetsAtMs": int(resets_at) if isinstance(resets_at, (int, float)) else None,
                 "resetDescription": w.get("resetDescription") or "",
                 "minutesUntilReset": mins_left,
+                "windowMinutes": win_mins,
             }
         )
     return windows
+
+
+def infer_window_minutes(key: Any, label: Any, explicit: Any = None) -> int | None:
+    if isinstance(explicit, (int, float)) and not isinstance(explicit, bool) and explicit > 0:
+        return int(round(float(explicit)))
+    hay = f"{key or ''} {label or ''}".lower()
+    if "5h" in hay or "5-hour" in hay or "session" in hay:
+        return 300
+    if "week" in hay or re.search(r"\bwk\b", hay):
+        return 10080
+    if "month" in hay or re.search(r"\bmo\b", hay):
+        return 43200
+    if "24h" in hay or "day" in hay or "daily" in hay:
+        return 1440
+    return None
+
+
+def classify_pace_mode(
+    pace: float,
+    remaining_pct: int,
+    window_mins: int | None,
+    mins_until_reset: int | None,
+    reserve_floor: int,
+) -> str:
+    if remaining_pct <= reserve_floor or pace < 0.85:
+        return "CONSERVE"
+    if remaining_pct < reserve_floor + 10:
+        return "BALANCED"
+    if pace >= 2.0 or (
+        window_mins is not None
+        and window_mins >= 10080
+        and mins_until_reset is not None
+        and mins_until_reset <= 720
+        and remaining_pct >= reserve_floor + 15
+    ):
+        return "HAMMER"
+    if pace >= 1.25:
+        return "PUSH"
+    return "BALANCED"
+
+
+def enrich_window_pace(w: dict[str, Any], reserve_floor: int) -> dict[str, Any]:
+    win_mins = infer_window_minutes(w.get("key"), w.get("label"), w.get("windowMinutes"))
+    mins_left = w.get("minutesUntilReset")
+    used = as_int(w.get("usedPercent"), 0, 0, 100)
+    rem = as_int(w.get("remainingPercent"), max(0, 100 - used), 0, 100)
+    if not isinstance(mins_left, (int, float)) or isinstance(mins_left, bool) or not win_mins or win_mins <= 0:
+        return {**w, "windowMinutes": win_mins, "pace": None, "paceMode": None}
+
+    rem_mins = max(3.0, float(mins_left))
+    time_rem_frac = min(1.0, max(0.001, rem_mins / float(win_mins)))
+    quota_rem_frac = min(1.0, max(0.0, float(rem) / 100.0))
+    raw_pace = quota_rem_frac / time_rem_frac
+    pace = min(99.9, math.floor(raw_pace * 100.0 + 0.5) / 100.0)
+    mode = classify_pace_mode(pace, rem, win_mins, int(mins_left), reserve_floor)
+    return {**w, "windowMinutes": win_mins, "pace": pace, "paceMode": mode}
+
+
+def summarize_pool_pace(pool_wins: list[dict[str, Any]], reserve_floor: int) -> dict[str, Any] | None:
+    paced = [w for w in pool_wins if isinstance(w.get("pace"), (int, float)) and w.get("paceMode")]
+    if not paced:
+        return None
+    conserve_wins = [
+        w
+        for w in paced
+        if as_int(w.get("remainingPercent"), 100, 0, 100) <= reserve_floor or w.get("paceMode") == "CONSERVE"
+    ]
+    if conserve_wins:
+        tightest = min(conserve_wins, key=lambda w: float(w["pace"]))
+        return {"pace": float(tightest["pace"]), "paceMode": "CONSERVE"}
+
+    sustained = [w for w in paced if (w.get("windowMinutes") or 0) >= 10080]
+    candidates = sustained if sustained else paced
+    if any(float(w["pace"]) < 1.0 for w in candidates):
+        pick = min(candidates, key=lambda w: float(w["pace"]))
+        return {"pace": float(pick["pace"]), "paceMode": str(pick["paceMode"])}
+
+    surplus = [w for w in candidates if w.get("paceMode") in ("HAMMER", "PUSH")]
+    if surplus:
+        pick = max(surplus, key=lambda w: (3 if w["paceMode"] == "HAMMER" else 2, float(w["pace"])))
+        return {"pace": float(pick["pace"]), "paceMode": str(pick["paceMode"])}
+
+    pick = min(candidates, key=lambda w: float(w["pace"]))
+    return {"pace": float(pick["pace"]), "paceMode": "BALANCED"}
+
+
+def compute_channel_pace(
+    raw_windows: list[dict[str, Any]], reserve_floor: int
+) -> tuple[list[dict[str, Any]], float | None, str | None, dict[str, dict[str, Any]]]:
+    enriched = [enrich_window_pace(w, reserve_floor) for w in raw_windows]
+    by_pool: dict[str, list[dict[str, Any]]] = {}
+    pool_worsts: dict[str, int] = {}
+    for w in enriched:
+        pool = str(w.get("pool") or "default")
+        by_pool.setdefault(pool, []).append(w)
+        used = as_int(w.get("usedPercent"), 0, 0, 100)
+        pool_worsts[pool] = max(pool_worsts.get(pool, 0), used)
+
+    pool_paces: dict[str, dict[str, Any]] = {}
+    for pool, pwins in by_pool.items():
+        summary = summarize_pool_pace(pwins, reserve_floor)
+        if summary is not None:
+            pool_paces[pool] = summary
+
+    max_allowed = max(5, 100 - reserve_floor)
+    routable = [(p, info) for p, info in pool_paces.items() if pool_worsts.get(p, 0) < max_allowed]
+    active = routable if routable else list(pool_paces.items())
+    if not active:
+        return enriched, None, None, pool_paces
+
+    conserve = [info for _, info in active if info["paceMode"] == "CONSERVE"]
+    if conserve:
+        pick = min(conserve, key=lambda info: float(info["pace"]))
+        return enriched, float(pick["pace"]), "CONSERVE", pool_paces
+
+    surplus = [info for _, info in active if info["paceMode"] in ("HAMMER", "PUSH")]
+    if surplus:
+        pick = max(surplus, key=lambda info: (3 if info["paceMode"] == "HAMMER" else 2, float(info["pace"])))
+        return enriched, float(pick["pace"]), str(pick["paceMode"]), pool_paces
+
+    pick = min((info for _, info in active), key=lambda info: float(info["pace"]))
+    return enriched, float(pick["pace"]), "BALANCED", pool_paces
 
 
 def compute_watermark(
@@ -1074,8 +1210,10 @@ def compute_watermark(
     near_reset_min = as_int(policy.get("nearResetMinutes"), 30, 5, 120)
     max_used_allowed = max(5, 100 - reserve_floor)
 
+    enriched_wins, ch_pace, ch_pace_mode, pool_paces = compute_channel_pace(windows, reserve_floor)
+
     pool_worsts: dict[str, int] = {}
-    for w in windows:
+    for w in enriched_wins:
         pool = str(w.get("pool") or "default")
         used = as_int(w.get("usedPercent"), 0, 0, 100)
         pool_worsts[pool] = max(pool_worsts.get(pool, 0), used)
@@ -1096,7 +1234,7 @@ def compute_watermark(
             f"Sub-pool reserve reached on {', '.join(exhausted)} — route only to healthy sub-pool: {', '.join(healthy)}.",
         )
 
-    for w in windows:
+    for w in enriched_wins:
         mins = w.get("minutesUntilReset")
         used = as_int(w.get("usedPercent"), 0, 0, 100)
         pool = str(w.get("pool") or "default")
@@ -1111,12 +1249,55 @@ def compute_watermark(
                 f"{w.get('label', 'Window')} resets in {mins}m ({w.get('remainingPercent', 100 - used)}% unused) — prioritize before reset!",
             )
 
-    if worst_used >= warn_used:
+    pace_waives_warn = bool(pool_paces) and all(
+        info["paceMode"] in ("HAMMER", "PUSH") for info in pool_paces.values()
+    )
+    if worst_used >= warn_used and not pace_waives_warn:
+        pace_hint = f" (pace {ch_pace:.2f}x {ch_pace_mode})" if ch_pace is not None and ch_pace_mode else ""
         return (
             "AMBER_THROTTLE",
-            f"Moderate usage ({worst_used}% used). Reserve for Approve/Reject gates or step down to faster models.",
+            f"Moderate usage ({worst_used}% used{pace_hint}). Reserve for Approve/Reject gates or step down to faster models.",
         )
-    return "GREEN", f"Plenty of headroom ({100 - worst_used}% remaining). Full flagship & high effort available."
+
+    rem_pct = 100 - worst_used
+    if ch_pace is not None and ch_pace_mode == "HAMMER":
+        return (
+            "GREEN",
+            f"Surplus pace ({ch_pace:.2f}x HAMMER, {rem_pct}% remaining) — prioritize heavy tasks & high/max effort before reset.",
+        )
+    if ch_pace is not None and ch_pace_mode == "PUSH":
+        return (
+            "GREEN",
+            f"Ahead of pace ({ch_pace:.2f}x PUSH, {rem_pct}% remaining) — surplus headroom for flagship & high effort.",
+        )
+    if ch_pace is not None and ch_pace_mode == "CONSERVE":
+        return (
+            "GREEN",
+            f"Fast burn ({ch_pace:.2f}x CONSERVE, {rem_pct}% remaining) — burning ahead of clock; step down effort or concurrency.",
+        )
+    return "GREEN", f"Plenty of headroom ({rem_pct}% remaining). Full flagship & high effort available."
+
+
+def short_tooltip_window_label(raw: str) -> str:
+    s = re.sub(r"(?i)^5h (Session|Window)$", "5h", raw)
+    s = re.sub(r"(?i)^Weekly$", "Wk", s)
+    s = re.sub(r"(?i)^Monthly( Plan)?$", "Mo", s)
+    s = re.sub(r"(?i)^Gemini 5h$", "Gem5h", s)
+    s = re.sub(r"(?i)^Gemini Weekly$", "GemWk", s)
+    s = re.sub(r"(?i)^Claude/3P 5h$", "3P5h", s)
+    s = re.sub(r"(?i)^Claude/3P Weekly$", "3PWk", s)
+    return s
+
+
+def format_pace_short(pace: float) -> str:
+    if pace >= 10:
+        return f"{int(round(pace))}x"
+    rounded = math.floor(pace * 10.0 + 0.5) / 10.0
+    return f"{rounded:.1f}x"
+
+
+def clamp_tooltip(raw: str, max_len: int = 250) -> str:
+    return raw if len(raw) <= max_len else (raw[: max_len - 1] + "…")
 
 
 def select_top_models(models: list[dict[str, Any]], default_model: str | None) -> list[dict[str, Any]]:
@@ -1241,6 +1422,8 @@ def probe_fleet(force_models: bool = False, refresh_usage: bool = False) -> dict
                         }
                     ]
 
+        reserve_floor_val = as_int(policy.get("reserveFloorPercent"), 20, 5, 60)
+        windows, ch_pace, ch_pace_mode, pool_paces = compute_channel_pace(windows, reserve_floor_val)
         enabled = pid not in disabled_set
         watermark, recommendation = compute_watermark(
             authenticated,
@@ -1269,6 +1452,9 @@ def probe_fleet(force_models: bool = False, refresh_usage: bool = False) -> dict
                 "planType": plan_type,
                 "statusError": status_error,
                 "windows": windows,
+                "pace": ch_pace,
+                "paceMode": ch_pace_mode,
+                "poolPaces": pool_paces,
                 "resetCredits": reset_credits,
                 "watermark": watermark,
                 "recommendation": recommendation,
@@ -1327,6 +1513,8 @@ def probe_fleet(force_models: bool = False, refresh_usage: bool = False) -> dict
             if authenticated
             else (None, [])
         )
+        reserve_floor_val = as_int(policy.get("reserveFloorPercent"), 20, 5, 60)
+        windows, ch_pace, ch_pace_mode, pool_paces = compute_channel_pace(windows, reserve_floor_val)
         enabled = pid not in disabled_set
         watermark, recommendation = compute_watermark(
             authenticated,
@@ -1355,6 +1543,9 @@ def probe_fleet(force_models: bool = False, refresh_usage: bool = False) -> dict
                 "planType": plan_type,
                 "statusError": status_error,
                 "windows": windows,
+                "pace": ch_pace,
+                "paceMode": ch_pace_mode,
+                "poolPaces": pool_paces,
                 "resetCredits": 0,
                 "watermark": watermark,
                 "recommendation": recommendation,
@@ -1398,19 +1589,27 @@ def probe_fleet(force_models: bool = False, refresh_usage: bool = False) -> dict
         pill_text = " · ".join(pill_parts[:4])
 
     tooltip_lines = [
-        f"{c['name']}: "
+        f"{c['shortLabel']}: "
         + (
-            f"Cooldown ({tripped_map[c['id']]['reason']})"
+            "Cooldown"
             if c["id"] in tripped_map
             else (
-                ", ".join(
-                    f"{w['label']} {w['remainingPercent']}% left"
-                    + (f" ({w['resetDescription']})" if w["resetDescription"] else "")
-                    for w in c["windows"]
+                (
+                    ", ".join(
+                        f"{short_tooltip_window_label(str(w['label']))} {w['remainingPercent']}%"
+                        for w in c["windows"]
+                    )
+                    + (
+                        f" ({format_pace_short(float(c['pace']))}"
+                        + (f" {c['paceMode']}" if c.get("paceMode") != "BALANCED" else "")
+                        + ")"
+                        if isinstance(c.get("pace"), (int, float)) and c.get("paceMode")
+                        else ""
+                    )
                 )
                 if c["windows"]
                 else (
-                    "Ready (no % API)"
+                    "Ready"
                     if c["watermark"] == "UNMETERED"
                     else ("Quota telemetry unavailable" if c["watermark"] == "UNKNOWN_QUOTA" else "Paused")
                 )
@@ -1419,6 +1618,7 @@ def probe_fleet(force_models: bool = False, refresh_usage: bool = False) -> dict
         for c in active_channels
     ]
 
+    raw_tooltip = " | ".join(tooltip_lines) if tooltip_lines else "Click to inspect AI provider quotas"
     state = {
         "schemaVersion": 1,
         "updatedAtMs": now_ms,
@@ -1426,7 +1626,7 @@ def probe_fleet(force_models: bool = False, refresh_usage: bool = False) -> dict
         "statusBar": {
             "text": pill_text,
             "tone": worst_tone,
-            "tooltip": " | ".join(tooltip_lines) if tooltip_lines else "Click to inspect AI provider quotas",
+            "tooltip": clamp_tooltip(raw_tooltip),
         },
         "activeCount": len(active_channels),
         "channels": channels,
@@ -1446,7 +1646,7 @@ def format_markdown(state: dict[str, Any]) -> str:
         "",
         f"- **Policy**: Reserve floor `{state['policy']['reserveFloorPercent']}%` · Throttle warn `{state['policy']['throttleWarnUsedPercent']}%` · Harvest window `<={state['policy']['nearResetMinutes']}m`",
         "",
-        "| Channel | Plan / Status | Quota Remaining | Tier & Watermark | Top Models & Supported Efforts |",
+        "| Channel | Plan / Status | Quota Remaining | Tier, Watermark & Pace | Top Models & Supported Efforts |",
         "| :--- | :--- | :--- | :--- | :--- |",
     ]
     for c in state["channels"]:
@@ -1456,6 +1656,7 @@ def format_markdown(state: dict[str, Any]) -> str:
             q_str = "<br/>".join(
                 f"{w['label']}: **{w['remainingPercent']}%** left (used {w['usedPercent']}%"
                 + (f", resets {w['resetDescription']}" if w["resetDescription"] else "")
+                + (f", `{w['pace']:.2f}x`" if isinstance(w.get("pace"), (int, float)) else "")
                 + ")"
                 for w in c["windows"]
             )
@@ -1469,9 +1670,18 @@ def format_markdown(state: dict[str, Any]) -> str:
             f"`{m['id']}` ({','.join(m.get('efforts') or [])})" for m in rec_models
         ) or f"efforts: {','.join(c['efforts'])}"
         t_lbl = tier_desc.get(c.get("tier") or "standard", "STANDARD · Balanced Pool")
+        pool_paces = c.get("poolPaces") or {}
+        if len(pool_paces) > 1:
+            pace_str = "<br/>Pace: " + ", ".join(
+                f"`{p}` `{info['paceMode']} ({info['pace']:.2f}x)`" for p, info in pool_paces.items()
+            )
+        elif isinstance(c.get("pace"), (int, float)) and c.get("paceMode"):
+            pace_str = f"<br/>Pace: `{c['paceMode']} ({c['pace']:.2f}x)`"
+        else:
+            pace_str = ""
         note_str = f"<br/>_{c['policyNote']}_" if c.get("policyNote") else ""
         lines.append(
-            f"| **{c['name']}** (`{c['id']}`) | `{c['planType'] or 'OK'}` | {q_str} | **{t_lbl}**<br/>`{c['watermark']}`{note_str} | {m_str} |"
+            f"| **{c['name']}** (`{c['id']}`) | `{c['planType'] or 'OK'}` | {q_str} | **{t_lbl}**<br/>`{c['watermark']}`{pace_str}{note_str} | {m_str} |"
         )
     return "\n".join(lines)
 

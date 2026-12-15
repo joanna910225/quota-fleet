@@ -23,7 +23,8 @@ import {
   type OrcaNode,
   type PanelContext
 } from 'orca'
-import type { CapacityTier, ChannelState, FleetState, ModelSpec, QuotaWindow } from './protocol'
+import { computeChannelPace, formatPaceShort } from './pace'
+import type { CapacityTier, ChannelState, FleetPolicy, FleetState, ModelSpec, PaceMode, PoolPaceSummary, QuotaWindow } from './protocol'
 
 const MODELS_PER_PAGE = 3
 
@@ -85,23 +86,65 @@ function formatWin(w: QuotaWindow): string {
   return `${lbl} ${w.remainingPercent}%${rst ? ` (${rst})` : ''}`
 }
 
-function formatQuotaLines(ch: ChannelState): string[] {
+type QuotaDisplayLine = {
+  text: string
+  tone?: 'danger' | 'warning'
+}
+
+function poolLineTone(
+  wins: QuotaWindow[],
+  poolSummary: PoolPaceSummary | undefined,
+  policy: FleetPolicy
+): 'danger' | 'warning' | undefined {
+  if (wins.length === 0) return undefined
+  const maxAllowed = Math.max(5, 100 - policy.reserveFloorPercent)
+  const worstUsed = Math.max(...wins.map((w) => w.usedPercent))
+  if (worstUsed >= maxAllowed) return 'danger'
+  if (poolSummary?.paceMode === 'CONSERVE') return 'warning'
+  const waived = poolSummary?.paceMode === 'HAMMER' || poolSummary?.paceMode === 'PUSH'
+  if (worstUsed >= policy.throttleWarnUsedPercent && !waived) return 'warning'
+  return undefined
+}
+
+function formatQuotaLines(
+  ch: ChannelState,
+  poolPaces: Record<string, PoolPaceSummary>,
+  effectivePace: number | null,
+  policy: FleetPolicy
+): QuotaDisplayLine[] {
   if (ch.windows.length === 0) {
-    if (ch.watermark === 'UNMETERED') return ['Ready (no % API)']
-    if (ch.watermark === 'DISABLED') return ['Paused']
-    return ['Quota telemetry unavailable — excluded']
+    if (ch.watermark === 'UNMETERED') return [{ text: 'Ready (no % API)' }]
+    if (ch.watermark === 'DISABLED') return [{ text: 'Paused' }]
+    return [{ text: 'Quota telemetry unavailable — excluded', tone: 'warning' }]
   }
 
   const gemWins = ch.windows.filter((w) => w.pool === 'gemini')
   const threePWins = ch.windows.filter((w) => w.pool === '3p')
   if (gemWins.length > 0 && threePWins.length > 0) {
+    const gemTag = poolPaces.gemini ? ` · ${formatPaceShort(poolPaces.gemini.pace)}` : ''
+    const threePTag = poolPaces['3p'] ? ` · ${formatPaceShort(poolPaces['3p'].pace)}` : ''
     return [
-      `Gem: ${gemWins.map(formatWin).join(' · ')}`,
-      `3P: ${threePWins.map(formatWin).join(' · ')}`
+      {
+        text: `Gem: ${gemWins.map(formatWin).join(' · ')}${gemTag}`,
+        tone: ch.watermark === 'RED_RESERVED' ? 'danger' : poolLineTone(gemWins, poolPaces.gemini, policy)
+      },
+      {
+        text: `3P: ${threePWins.map(formatWin).join(' · ')}${threePTag}`,
+        tone: ch.watermark === 'RED_RESERVED' ? 'danger' : poolLineTone(threePWins, poolPaces['3p'], policy)
+      }
     ]
   }
 
-  return [ch.windows.map(formatWin).join(' · ')]
+  const defSummary = poolPaces.default
+  const pVal = defSummary?.pace ?? effectivePace
+  const paceTag = typeof pVal === 'number' ? ` · ${formatPaceShort(pVal)}` : ''
+  const defaultTone =
+    ch.watermark === 'RED_RESERVED'
+      ? 'danger'
+      : ch.watermark === 'AMBER_THROTTLE' || ch.watermark === 'UNKNOWN_QUOTA'
+        ? 'warning'
+        : poolLineTone(ch.windows, defSummary, policy)
+  return [{ text: `${ch.windows.map(formatWin).join(' · ')}${paceTag}`, tone: defaultTone }]
 }
 
 function compactPlanMeta(ch: ChannelState): string {
@@ -289,23 +332,29 @@ export function setup(ctx: PanelContext): void {
   )
 }
 
+function renderPaceBadge(paceMode: PaceMode | null | undefined) {
+  if (paceMode === 'HAMMER') return <Badge tone="accent">猛用</Badge>
+  if (paceMode === 'PUSH') return <Badge tone="success">充裕</Badge>
+  if (paceMode === 'CONSERVE') return <Badge tone="warning">省用</Badge>
+  return null
+}
+
 function renderHarnessRow(
   ch: ChannelState,
+  policy: FleetPolicy,
   policyEnabled: boolean,
   isTripped: boolean,
   selectedMap: Record<string, string>,
   pageMap: Record<string, number>
 ) {
   const activeModel = resolveSelectedModel(ch, selectedMap)
-  const quotaLines = formatQuotaLines(ch)
+  const computedPace =
+    ch.poolPaces && ch.pace !== undefined
+      ? { pace: ch.pace ?? null, paceMode: ch.paceMode ?? null, poolPaces: ch.poolPaces }
+      : computeChannelPace(ch.windows, policy.reserveFloorPercent)
+  const quotaLines = formatQuotaLines(ch, computedPace.poolPaces, computedPace.pace, policy)
   const planMeta = compactPlanMeta(ch)
   const tier: CapacityTier = ch.tier || 'standard'
-  const quotaTone =
-    ch.watermark === 'RED_RESERVED'
-      ? 'danger'
-      : ch.watermark === 'AMBER_THROTTLE' || ch.watermark === 'UNKNOWN_QUOTA'
-        ? 'warning'
-        : undefined
 
   const totalModels = ch.models.length
   const totalPages = Math.max(1, Math.ceil(totalModels / MODELS_PER_PAGE))
@@ -336,6 +385,8 @@ function renderHarnessRow(
             <Badge tone="warning">Throttle</Badge>
           ) : ch.watermark === 'HARVEST_SOON' ? (
             <Badge tone="accent">Harvest</Badge>
+          ) : policyEnabled && ch.watermark === 'GREEN' ? (
+            renderPaceBadge(computedPace.paceMode)
           ) : null}
           {isTripped ? (
             <Link onPress={() => void handleClearTrip(ch.id)}>Clear</Link>
@@ -349,8 +400,8 @@ function renderHarnessRow(
       </Row>
 
       {quotaLines.map((line, i) => (
-        <Text key={i} size="xs" tone={quotaTone} muted={!policyEnabled} truncate>
-          {line}
+        <Text key={i} size="xs" tone={line.tone} muted={!policyEnabled} truncate>
+          {line.text}
         </Text>
       ))}
 
@@ -479,6 +530,7 @@ export default function QuotaFleetPanel() {
           {activeChannels.map((ch) =>
             renderHarnessRow(
               ch,
+              state.policy,
               !state.policy.disabledProviders.includes(ch.id),
               Boolean(trippedProviders[ch.id]),
               selectedMap,
