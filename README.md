@@ -62,8 +62,8 @@ Quota Fleet  9s ago                                      ↻   🔍   ⚙
 | Channel | Orca Harness | Zero-Token Quota Source | Model & Effort Discovery | Default Routing Role |
 | :--- | :--- | :--- | :--- | :--- |
 | **GPT · Codex** (`codex`) | `--agent codex` | `orca account list --json` (`5h`, `Weekly`, reset credits) | `~/.codex/models_cache.json` | **Scarce Judge Pool**: Protected for concise `Approve/Reject` tie-breakers or `HARVEST_SOON` (`<=30m` to reset) |
-| **Gemini · Antigravity** (`antigravity`) | `--agent antigravity` | `agy usage --json` (**Dual independent pools**: *Gemini* vs *Claude/3P* 5h & weekly) | `agy models` (tab-delimited family aggregation) | **Primary Pool A**: Full orchestration, coding & cross-family review (routes to `Claude/3P` sub-pool if `Gemini` runs low) |
-| **OpenCode 2 · CMD** (`opencode2`) | `--agent opencode2` | Non-interactive PTY `/usage` (`GOAT/Pro Monthly`, `5h`, `Weekly`, `Extra Credits`, 2m cache) | `opencode-cmd-provider` catalog (`models.json` per-model efforts & costs) | **Primary Pool B**: High-throughput open-source / Flash execution (`deepseek-v4.1-flash#high`, `deepseek-v4-pro#high`, `Qwen4-Max#xhigh`) |
+| **Gemini · Antigravity** (`antigravity`) | `--agent antigravity` | `agy usage --json` (**Dual independent pools**: *Gemini* vs *Claude/3P* 5h & weekly) | `agy models` (tab-delimited family aggregation) | **Standard Balanced Pool**: Interactive work, bounded edits & cross-family `Claude/3P` reviews (avoid heavy parallel fan-out; offload bulk work to `OpenCode 2`) |
+| **OpenCode 2 · CMD** (`opencode2`) | `--agent opencode2` | Non-interactive PTY `/usage` (`GOAT/Pro Monthly`, `5h`, `Weekly`, `Extra Credits`, 2m cache) | `opencode-cmd-provider` catalog (`models.json` per-model efforts & costs) | **Abundant Primary & Offload Pool**: Bulk coding, long context, tests & parallel execution (`deepseek-v4.1-flash#max`, `deepseek-v4-pro#high`, `Qwen4-Max#xhigh`) |
 | **Other Native Providers** (`claude`, `opencode`, `kimi`, `minimax`, `grok`, `zcode`, `muse`) | Native Orca agents | `orca account list --json` | Provider config / fallback efforts | Auto-activated upon sign-in; hidden under *Signed Out* when inactive |
 | **Custom Standalone CLIs** | User CLI | Optional; runs as `UNMETERED` (`✓`) when enabled by toggle | Custom `listModelsCmd` | User-defined via `⚙ -> Add Custom CLI` |
 
@@ -109,6 +109,17 @@ Inspired by QuotaMax's time-elapsed burn pacing, every quota window and sub-pool
 - **`BALANCED` (`0.85x–1.24x`)**: Tracking the clock sustainably (quiet inline ratio `· 1.0x`, no header badge).
 - **`CONSERVE` (`< 0.85x` · `省用`)**: Burning faster than the clock (e.g. `35%` of a `5h` window burned in the first `20m` = `0.7x`). Surfaces an early warning badge and steps down effort/concurrency even before static `50%` usage is reached.
 
+### Design Principles: Single-Loop First × Cross-Pool Offloading
+
+Inspired by Anthropic's guidance on folding unnecessary subagents into the main agent loop — adapted for **multi-subscription pooled quotas**:
+1. **Default to a Single Loop**: Keep tightly coupled planning, editing, and test verification inside one context window (prefer stepping down `effort` or starting in a cheaper main model rather than paying coordinator + handoff overhead).
+2. **Spawn Subagents Only for 4 Concrete Reasons**:
+   - **Context Isolation**: Discardable log/repo scans returning a compact summary.
+   - **True Parallelism**: Non-overlapping modules executing concurrently.
+   - **Cross-Pool Offloading**: Offload self-contained bulk work from a `STANDARD` (`Antigravity Pro`) or `SCARCE` (`Codex`) loop to an `ABUNDANT` / `HAMMER` pool (`OpenCode 2`).
+   - **Cross-Family Verification**: Independent black-box `Evaluator` review (`<= 2` rounds).
+3. **Progressive Disclosure & Lean Tooling**: One CLI entrypoint (`probe-fleet.py`) instead of dozens of fine-grained tools, a <80-line `SKILL.md` loaded on demand, and Golden routing evals in [`skill/evals/routing-cases.json`](skill/evals/routing-cases.json) to prevent prompt/policy regressions.
+
 ---
 
 ## Installation
@@ -135,19 +146,20 @@ Press **`Cmd+Shift+Y`** (macOS) or **`Ctrl+Shift+Y`** (Windows/Linux), or click 
 Link `skill/` into your agent skill directories so **Codex**, **Claude Code**, **Antigravity**, and **OpenCode** share the exact same live probe engine and policy sliders:
 
 ```sh
-mkdir -p ~/.agents/skills ~/.gemini/config/skills ~/.claude/skills
+mkdir -p ~/.agents/skills ~/.gemini/config/skills ~/.claude/skills ~/.codex/skills
 ln -sfn "$(pwd)/skill" ~/.agents/skills/quota-aware-orchestrator
 ln -sfn ~/.agents/skills/quota-aware-orchestrator ~/.gemini/config/skills/quota-aware-orchestrator
 ln -sfn ~/.agents/skills/quota-aware-orchestrator ~/.claude/skills/quota-aware-orchestrator
+ln -sfn ~/.agents/skills/quota-aware-orchestrator ~/.codex/skills/quota-aware-orchestrator
 ```
 
-*(Optional)* Add the Pre-Task Gate rule to `~/.gemini/config/GEMINI.md`, `~/.codex/AGENTS.md`, `~/.config/opencode/AGENTS.md`, or `~/.claude/CLAUDE.md`:
+*(Optional)* Add the Pre-Task Gate rule to `~/.gemini/config/GEMINI.md`, `~/.codex/AGENTS.md`, `~/.config/opencode/AGENTS.md`, or `~/.claude/CLAUDE.md` (keep global rules minimal; let `SKILL.md` load on demand):
 
 ```markdown
 ## Pre-Task Quota-Aware Workflow Gate
-- For L0 trivial edits (1–2 steps) or Q&A, execute directly; for L2 multi-worker orchestration, cross-module replans, or touching `SCARCE` pools, read and follow `~/.agents/skills/quota-aware-orchestrator/SKILL.md` (clarifying ambiguous requirements before dispatch).
-- Run `python3 ~/.agents/skills/quota-aware-orchestrator/scripts/probe-fleet.py --quick --markdown` first to inspect live channels, capacity tiers (`ABUNDANT` / `STANDARD` / `SCARCE`), remaining quotas, models, and efforts; select the matching topology (`Parallelization` / `Prompt Chaining` / `Evaluator-Optimizer` with max 2 review rounds) and wait for `Approve` before launching workers.
-- Re-check `probe-fleet.py --quick --json` between waves and reroute dynamically if a channel enters `AMBER_THROTTLE` or `RED_RESERVED`.
+- Default to folding work into the current single loop (step down `effort` or use a cheaper pool directly before spawning workers); for L0 trivial edits or Q&A, execute directly. Only spawn subagents/workers for context isolation, true independent parallelism, cross-pool offloading to `ABUNDANT` / `HAMMER` pools, or cross-family `Evaluator` review — in those L2 cases (or before touching `SCARCE` pools), read `~/.agents/skills/quota-aware-orchestrator/SKILL.md` first and clarify ambiguous requirements.
+- Never rely on hardcoded model lists or static generosity assumptions: run `python3 ~/.agents/skills/quota-aware-orchestrator/scripts/probe-fleet.py --quick --markdown` to inspect live channels, capacity tiers (`ABUNDANT` / `STANDARD` / `SCARCE`), remaining quotas, burn `Pace`, latest models, and efforts; include a 1-line `Fold Check`, pick the matching topology (`Parallelization` / `Prompt Chaining` / `Evaluator-Optimizer`, max 2 rounds), and wait for explicit `Approve` before launching workers.
+- Between orchestration waves, re-run `probe-fleet.py --quick --json` and dynamically throttle or reroute tasks when a channel enters `CONSERVE`, `AMBER_THROTTLE`, or `RED_RESERVED`.
 ```
 
 ### 3. Invoking Across Agents

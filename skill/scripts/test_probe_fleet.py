@@ -249,6 +249,65 @@ class ProbeFleetTests(unittest.TestCase):
         self.assertEqual(wm_late, "GREEN")
         self.assertIn("HAMMER", rec_late)
 
+    def test_format_markdown_includes_fold_rule_and_pace_column(self):
+        md = probe.format_markdown(
+            {
+                "policy": {"reserveFloorPercent": 20, "throttleWarnUsedPercent": 50, "nearResetMinutes": 30},
+                "channels": [
+                    {
+                        "id": "opencode2",
+                        "name": "OpenCode 2 · CMD",
+                        "authenticated": True,
+                        "planType": "GOAT Plan",
+                        "windows": [
+                            {
+                                "label": "Weekly",
+                                "usedPercent": 3,
+                                "remainingPercent": 97,
+                                "resetDescription": "in 3d",
+                                "pace": 2.09,
+                            }
+                        ],
+                        "watermark": "GREEN",
+                        "tier": "abundant",
+                        "pace": 2.09,
+                        "paceMode": "HAMMER",
+                        "poolPaces": {"default": {"pace": 2.09, "paceMode": "HAMMER"}},
+                        "models": [{"id": "deepseek/deepseek-v4.1-flash", "efforts": ["low", "high", "max"], "recommended": True}],
+                        "efforts": ["low", "high", "max"],
+                    }
+                ],
+            }
+        )
+        self.assertIn("Fold shared-context work", md)
+        self.assertIn("`HAMMER (2.09x)`", md)
+
+    def test_golden_routing_eval_cases_are_valid_and_aligned(self):
+        eval_file = SCRIPT.resolve().parents[1] / "evals" / "routing-cases.json"
+        data = json.loads(eval_file.read_text(encoding="utf-8"))
+        cases = data.get("cases") or []
+        self.assertGreaterEqual(len(cases), 8)
+        valid_decisions = {
+            "FOLD_SINGLE_LOOP",
+            "SPAWN_WORKERS",
+            "SWITCH_SUBPOOL",
+            "EXCLUDE_CHANNEL",
+            "THROTTLE_CONSERVE",
+        }
+        seen_ids = set()
+        for case in cases:
+            cid = case.get("id")
+            self.assertTrue(isinstance(cid, str) and cid)
+            self.assertNotIn(cid, seen_ids)
+            seen_ids.add(cid)
+            self.assertIn(case.get("expectedDecision"), valid_decisions)
+            self.assertTrue(case.get("rationale"))
+            for ch_state in (case.get("fleetState") or {}).values():
+                if "tier" in ch_state:
+                    self.assertIn(ch_state["tier"], probe.VALID_TIERS)
+                if "paceMode" in ch_state:
+                    self.assertIn(ch_state["paceMode"], ("HAMMER", "PUSH", "BALANCED", "CONSERVE"))
+
 
 if __name__ == "__main__":
     unittest.main()

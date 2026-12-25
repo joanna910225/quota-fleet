@@ -1645,6 +1645,7 @@ def format_markdown(state: dict[str, Any]) -> str:
         "### Live Fleet Quota, Models & Effort Snapshot",
         "",
         f"- **Policy**: Reserve floor `{state['policy']['reserveFloorPercent']}%` · Throttle warn `{state['policy']['throttleWarnUsedPercent']}%` · Harvest window `<={state['policy']['nearResetMinutes']}m`",
+        "- **Rule**: Fold shared-context work into the current single loop (step down `effort` before spawning workers); offload self-contained bulk/dirty-context subtasks only to `ABUNDANT` / `HAMMER` pools or cross-family `Evaluator` checks.",
         "",
         "| Channel | Plan / Status | Quota Remaining | Tier, Watermark & Pace | Top Models & Supported Efforts |",
         "| :--- | :--- | :--- | :--- | :--- |",

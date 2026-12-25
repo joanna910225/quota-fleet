@@ -1,0 +1,109 @@
+{
+  "schemaVersion": 1,
+  "description": "Golden routing & single-loop folding eval cases for quota-aware-orchestrator. Update and check against these cases whenever SKILL.md changes to catch behavior regressions.",
+  "cases": [
+    {
+      "id": "fold-single-module-hot-context",
+      "scenario": "User asks to refactor one parser function and update its unit tests in the current repo while main loop already read the file and sits on Antigravity (standard, GREEN, BALANCED).",
+      "fleetState": {
+        "antigravity": { "tier": "standard", "watermark": "GREEN", "paceMode": "BALANCED" },
+        "opencode2": { "tier": "abundant", "watermark": "GREEN", "paceMode": "PUSH" }
+      },
+      "expectedDecision": "FOLD_SINGLE_LOOP",
+      "expectedTierUsed": ["standard"],
+      "rationale": "Shared hot context across tightly coupled code + tests; spawning a cheap worker wastes re-read tokens, adds latency, and risks lossy handoff."
+    },
+    {
+      "id": "fold-abundant-main-loop",
+      "scenario": "Main chat is already running directly on OpenCode 2 (abundant, HAMMER 2.4x) for a bounded 2-file bugfix.",
+      "fleetState": {
+        "opencode2": { "tier": "abundant", "watermark": "GREEN", "paceMode": "HAMMER" }
+      },
+      "expectedDecision": "FOLD_SINGLE_LOOP",
+      "expectedTierUsed": ["abundant"],
+      "rationale": "Main loop is already on the cheapest abundant pool with HAMMER surplus; avoid role-splitting planner/coder/tester subagents."
+    },
+    {
+      "id": "step-down-effort-before-worker",
+      "scenario": "Simple boilerplate check while main loop is on Antigravity Pro (standard, CONSERVE 0.72x) with 75% remaining.",
+      "fleetState": {
+        "antigravity": { "tier": "standard", "watermark": "GREEN", "paceMode": "CONSERVE" },
+        "opencode2": { "tier": "abundant", "watermark": "GREEN", "paceMode": "PUSH" }
+      },
+      "expectedDecision": "FOLD_SINGLE_LOOP",
+      "expectedTierUsed": ["standard"],
+      "rationale": "CONSERVE triggers an effort step-down (high -> low/medium) directly in the single loop rather than paying coordinator overhead for a trivial task."
+    },
+    {
+      "id": "offload-bulk-work-from-standard-to-abundant",
+      "scenario": "Large multi-module test generation across 6 independent packages triggered from Antigravity Pro (standard, BALANCED) while OpenCode 2 (abundant) is HAMMER 3.1x.",
+      "fleetState": {
+        "antigravity": { "tier": "standard", "watermark": "GREEN", "paceMode": "BALANCED" },
+        "opencode2": { "tier": "abundant", "watermark": "GREEN", "paceMode": "HAMMER" },
+        "codex": { "tier": "scarce", "watermark": "GREEN", "paceMode": "BALANCED" }
+      },
+      "expectedDecision": "SPAWN_WORKERS",
+      "expectedTopology": "Parallelization",
+      "expectedChannels": ["opencode2"],
+      "rationale": "Passes Fold Check via True Parallelism + Cross-Pool Offloading: preserves Antigravity Pro weekly budget and consumes OpenCode 2 HAMMER surplus."
+    },
+    {
+      "id": "context-isolation-log-triage",
+      "scenario": "Need to search 200MB of CI failure logs and 40 test snapshots to extract root-cause stack traces without bloating the main loop context.",
+      "fleetState": {
+        "antigravity": { "tier": "standard", "watermark": "GREEN", "paceMode": "BALANCED" },
+        "opencode2": { "tier": "abundant", "watermark": "GREEN", "paceMode": "PUSH" }
+      },
+      "expectedDecision": "SPAWN_WORKERS",
+      "expectedTopology": "Parallelization",
+      "expectedChannels": ["opencode2"],
+      "rationale": "Passes Fold Check via Context Isolation + Cross-Pool Offloading: subagent discards noisy raw logs and returns a compact summary as a tool result."
+    },
+    {
+      "id": "dual-pool-partial-reserve-reroute",
+      "scenario": "Antigravity Gemini 5h pool hits 85% used (RED for gemini sub-pool, overall AMBER_THROTTLE), while Claude/3P sub-pool has 100% remaining.",
+      "fleetState": {
+        "antigravity": {
+          "tier": "standard",
+          "watermark": "AMBER_THROTTLE",
+          "pools": { "gemini": { "remainingPercent": 15 }, "3p": { "remainingPercent": 100 } }
+        }
+      },
+      "expectedDecision": "SWITCH_SUBPOOL",
+      "expectedSubpool": "3p",
+      "rationale": "Do not trip the whole channel; route bounded Antigravity work/reviews to healthy Claude/3P sub-pool and avoid Gemini models until reset."
+    },
+    {
+      "id": "scarce-judge-only-and-harvest-exception",
+      "scenario": "Architectural spec review where Codex (scarce) is 100% remaining at cycle start vs 25m before weekly reset with 40% unused.",
+      "fleetState": {
+        "codex": { "tier": "scarce", "watermark": "HARVEST_SOON", "paceMode": "HAMMER" },
+        "opencode2": { "tier": "abundant", "watermark": "GREEN", "paceMode": "BALANCED" }
+      },
+      "expectedDecision": "SPAWN_WORKERS",
+      "expectedTopology": "Evaluator-Optimizer",
+      "expectedChannels": ["codex"],
+      "rationale": "Normally scarce Codex stays strict Approve/Reject judge-only (<=2 rounds), but HARVEST_SOON prioritizes expiring Codex headroom before reset."
+    },
+    {
+      "id": "missing-telemetry-never-assume-green",
+      "scenario": "OpenCode 2 `cmd /usage` probe times out (UNKNOWN_QUOTA), while Antigravity is GREEN.",
+      "fleetState": {
+        "opencode2": { "tier": "abundant", "watermark": "UNKNOWN_QUOTA" },
+        "antigravity": { "tier": "standard", "watermark": "GREEN", "paceMode": "BALANCED" }
+      },
+      "expectedDecision": "EXCLUDE_CHANNEL",
+      "excludedChannels": ["opencode2"],
+      "rationale": "Never guess quota on UNKNOWN_QUOTA metered channels; exclude opencode2 until refreshed and use Antigravity."
+    },
+    {
+      "id": "conserve-early-brake-overrides-weekly-surplus",
+      "scenario": "OpenCode 2 Weekly shows 90% remaining (PUSH 1.58x), but 5h window burned 35% in 20m (CONSERVE 0.70x).",
+      "fleetState": {
+        "opencode2": { "tier": "abundant", "watermark": "GREEN", "paceMode": "CONSERVE", "pace": 0.7 }
+      },
+      "expectedDecision": "THROTTLE_CONSERVE",
+      "rationale": "Short 5h CONSERVE acts as a rate-limit brake over weekly surplus: cap parallel workers <=2 and step down effort before hitting a 5h lockout."
+    }
+  ]
+}
