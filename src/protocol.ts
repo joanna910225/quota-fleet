@@ -23,6 +23,7 @@ export type QuotaWindow = {
   resetsAtMs: number | null
   resetDescription: string
   minutesUntilReset: number | null
+  runwayMinutes?: number
   windowMinutes?: number | null
   pace?: number | null
   paceMode?: PaceMode | null
@@ -40,6 +41,8 @@ export type ModelSpec = {
   defaultEffort: string
   efforts: string[]
   recommended?: boolean
+  intelligence?: number
+  planIncluded?: boolean | null
   lowCostPool?: boolean
 }
 
@@ -74,7 +77,19 @@ export type TripEntry = {
   reason: string
 }
 
-export type FleetPolicy = {
+export const recoveryPools = {
+  'antigravity/gemini': 'Gemini',
+  'codex/default': 'Codex',
+  'antigravity/3p': 'Claude / 3P',
+  'opencode2/default': 'OpenCode 2'
+}
+
+export type RecoveryPolicy = {
+  globalAutoGuard?: boolean
+  recoveryCapacity?: Record<string, number>
+}
+
+export type FleetPolicy = RecoveryPolicy & {
   version: number
   reserveFloorPercent: number
   throttleWarnUsedPercent: number
@@ -118,7 +133,7 @@ declare module 'orca' {
     'fleet.setChannelTier': { input: { providerId: string; tier: CapacityTier }; output: FleetState }
     'fleet.clearTrip': { input: { providerId: string }; output: FleetState }
     'fleet.updatePolicy': {
-      input: {
+      input: RecoveryPolicy & {
         reserveFloorPercent?: number
         throttleWarnUsedPercent?: number
         nearResetMinutes?: number
@@ -130,5 +145,62 @@ declare module 'orca' {
   }
   interface PluginPanelEvents {
     'fleet.changed': FleetState
+  }
+}
+
+export type Backup = {
+  intelligence?: number | null
+  plan?: string | null
+  quota?: { budget: number; capacity: number; window: string; remaining: number; pace: number | null } | null
+  key: string
+  agent: string
+  pool: string
+  model: string
+  tier: string
+  left: number
+  effort: string | null
+}
+export type SessionChoice = {
+  sid: string
+  workspace: string
+  agent: string
+  state: string
+  title: string
+}
+export type GuardView = {
+  title?: string
+  active: boolean
+  message: string
+  id?: string
+  sid?: string
+  workspace?: string
+  source?: string
+  savedAt?: number
+  hops?: number
+  auto?: boolean
+  alert?: boolean
+  canArm?: boolean
+  canResume?: boolean
+  target?: Backup
+  token?: string
+  choices?: SessionChoice[]
+}
+export type GlobalView = { sessions: GuardView[]; error?: string }
+
+export type GuardRequest =
+  | { action: 'scan' | 'status' }
+  | { action: 'watch'; sid: string; workspace: string; agent: string; pool: string }
+  | { action: 'stop'; id: string }
+  | { action: 'auto'; id: string; enabled: boolean }
+  | { action: 'manual'; id: string; token: string; target: Backup }
+
+declare module 'orca' {
+  interface PluginRequests {
+    'fleet.globalGuard': { input: { action: 'list' } | { action: 'pause-global'; id: string }; output: GlobalView }
+    'fleet.guard': { input: GuardRequest; output: GuardView }
+  }
+  interface PluginPanelEvents {
+    'guard.global': GlobalView
+    'guard.changed': GuardView
   }
 }

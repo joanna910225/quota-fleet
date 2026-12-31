@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import html
+import urllib.request
 import json
 import math
 import os
@@ -213,6 +215,14 @@ def sanitize_tripped(raw: Any, now_ms: int) -> dict[str, dict[str, Any]]:
     return active
 
 
+def recovery_capacity(raw: Any) -> dict[str, float]:
+    if not isinstance(raw, dict):
+        return {}
+    return {key: float(value) for key, value in raw.items()
+            if key in ("antigravity/gemini", "antigravity/3p", "codex/default", "opencode2/default")
+            and type(value) in (float, int) and 0.25 <= value <= 4}
+
+
 def load_merged_policy(now_ms: int | None = None) -> dict[str, Any]:
     ts = now_ms if now_ms is not None else int(time.time() * 1000)
     base = load_json(REPO_ROOT / "policy.default.json", {})
@@ -232,6 +242,11 @@ def load_merged_policy(now_ms: int | None = None) -> dict[str, Any]:
         "trippedProviders": sanitize_tripped(
             override.get("trippedProviders", base.get("trippedProviders", {})), ts
         ),
+        "globalAutoGuard": override.get("globalAutoGuard") is True,
+        "recoveryCapacity": {
+            **recovery_capacity(base.get("recoveryCapacity")),
+            **recovery_capacity(override.get("recoveryCapacity")),
+        },
         "channelTiers": {
             **sanitize_tiers(base.get("channelTiers")),
             **sanitize_tiers(override.get("channelTiers")),
@@ -339,6 +354,71 @@ def load_merged_providers() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]
         if isinstance(item, dict) and item.get("id"):
             by_id[item["id"]] = {**by_id.get(item["id"], {}), **item}
     return orca_native, list(by_id.values())
+
+
+def public_catalog_rows(page: str) -> dict[str, float | None]:
+    """Only take scores for exact model links in the public pricing table."""
+    rows = {}
+    def plain(cell: str) -> str:
+        return html.unescape(re.sub(r"<[^>]*>", "", cell)).strip()
+
+    for table in re.findall(r"<table\b[^>]*>(.*?)</table>", page, re.S | re.I):
+        headers = [plain(h).rstrip("↕").strip().casefold()
+                   for h in re.findall(r"<th\b[^>]*>(.*?)</th>", table, re.S | re.I)]
+        if "model" not in headers or "intelligence" not in headers:
+            continue
+        name, score = headers.index("model"), headers.index("intelligence")
+        for row in re.findall(r"<tr\b[^>]*>(.*?)</tr>", table, re.S | re.I):
+            cells = re.findall(r"<td\b[^>]*>(.*?)</td>", row, re.S | re.I)
+            if len(cells) != len(headers):
+                continue
+            model = re.search(r'href="/models/([a-z0-9-]+)"', cells[name])
+            if not model:
+                continue
+            value = plain(cells[score])
+            rating = float(value) if re.fullmatch(r"[0-9]{1,3}(?:[.][0-9]+)?", value) else None
+            rows[model.group(1)] = rating if rating is not None and 0 < rating <= 100 else None
+    return rows
+
+
+def catalog_page(url: str) -> dict:
+    request = urllib.request.Request(url, headers={"User-Agent": "QuotaFleet/0.2"})
+    with urllib.request.urlopen(request, timeout=5) as response:
+        rows = public_catalog_rows(response.read(8 * 1024 * 1024).decode("utf-8"))
+    if not rows or not any(rows.values()):
+        raise ValueError("No comparable model rows")
+    return rows
+
+
+def public_catalog(force: bool = False) -> dict:
+    # Fixed public URLs. Never include a session, subscription, model ID or account in a request.
+    path = CACHE_DIR / "public-catalog.json"
+    cached = load_json(path, {})
+    timestamp = int(time.time())
+    if force or timestamp >= cached.get("retryAt", 0):
+        try:
+            scores = catalog_page("https://commandcode.ai/models")
+            included = catalog_page("https://commandcode.ai/docs/plans/goat")
+            cached = {"scores": scores, "goat": sorted(included), "ts": timestamp,
+                      "retryAt": timestamp + 86400}
+        except (OSError, ValueError, TimeoutError):
+            cached["retryAt"] = timestamp + 3600
+        atomic_write_json(path, cached)
+    return cached if 0 <= timestamp - cached.get("ts", 0) <= 7 * 86400 else {}
+
+
+def enrich_catalog(channels: list[dict], catalog: dict) -> None:
+    scores = catalog.get("scores", {})
+    included = set(catalog.get("goat", []))
+    for channel in channels:
+        if channel["source"] != "orca":
+            continue
+        for model in channel["models"]:
+            slug = re.sub(r"[._:]", "-", model["id"].rsplit("/", 1)[-1].lower())
+            if scores.get(slug) is not None:
+                model["intelligence"] = scores[slug]
+            if channel["id"] == "opencode2" and (channel.get("planType") or "").upper().startswith("GOAT"):
+                model["planIncluded"] = (slug in included) if included else None
 
 
 def parse_codex_models() -> tuple[str | None, list[dict[str, Any]]]:
@@ -1559,6 +1639,11 @@ def probe_fleet(force_models: bool = False, refresh_usage: bool = False) -> dict
 
     atomic_write_json(MODELS_CACHE_FILE, cli_cache)
     atomic_write_json(USAGE_CACHE_FILE, usage_cache)
+    # Enrich only the output snapshot, never the original CLI catalog caches.
+    try:
+        enrich_catalog(channels, public_catalog(force_models))
+    except Exception:
+        pass  # An offline or changed public catalog must not stop live quota checks.
 
     active_channels = [c for c in channels if c["authenticated"]]
     pill_parts: list[str] = []
@@ -1646,6 +1731,7 @@ def format_markdown(state: dict[str, Any]) -> str:
         "",
         f"- **Policy**: Reserve floor `{state['policy']['reserveFloorPercent']}%` · Throttle warn `{state['policy']['throttleWarnUsedPercent']}%` · Harvest window `<={state['policy']['nearResetMinutes']}m`",
         "- **Rule**: Fold shared-context work into the current single loop (step down `effort` before spawning workers); offload self-contained bulk/dirty-context subtasks only to `ABUNDANT` / `HAMMER` pools or cross-family `Evaluator` checks.",
+        "- **Main chat recovery**: rank supported models by Intelligence and plan headroom across all windows.",
         "",
         "| Channel | Plan / Status | Quota Remaining | Tier, Watermark & Pace | Top Models & Supported Efforts |",
         "| :--- | :--- | :--- | :--- | :--- |",
@@ -1668,7 +1754,9 @@ def format_markdown(state: dict[str, Any]) -> str:
 
         rec_models = select_top_models(c["models"], c.get("defaultModel"))
         m_str = "<br/>".join(
-            f"`{m['id']}` ({','.join(m.get('efforts') or [])})" for m in rec_models
+            f"`{m['id']}` ({','.join(m.get('efforts') or [])})"
+            + (f" · Intelligence {m['intelligence']}" if m.get("intelligence") is not None else "")
+            for m in rec_models
         ) or f"efforts: {','.join(c['efforts'])}"
         t_lbl = tier_desc.get(c.get("tier") or "standard", "STANDARD · Balanced Pool")
         pool_paces = c.get("poolPaces") or {}

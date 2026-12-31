@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "quota-fleet",
   "name": "Quota Fleet",
-  "version": "0.1.0",
-  "description": "Live AI subscription quota, model & reasoning-effort monitor + orchestrator policy panel.",
+  "version": "0.2.0",
+  "description": "Subscription quotas, burn forecasts, local session checkpoints and optional quota failover.",
   "author": {
     "name": "joanna910225",
     "url": "https://github.com/joanna910225"
@@ -11,7 +11,7 @@
   "repository": "https://github.com/joanna910225/quota-fleet",
   "license": "MIT",
   "engines": {
-    "orca": ">=1.4.248"
+    "orca": ">=1.4.320"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
@@ -64,6 +64,15 @@
     },
     {
       "kind": "agent:read"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "notifications:show"
+    },
+    {
+      "kind": "agent:launch"
     }
   ]
 }

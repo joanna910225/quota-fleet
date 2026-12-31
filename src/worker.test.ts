@@ -292,3 +292,30 @@ test('computes burn pace modes, short-window brakes, and late-cycle throttle wai
   assert.match(codex.recommendation, /HAMMER/)
   await worker.deactivate()
 })
+
+test('recovery policy merges pool capacities without changing regular tiers', async () => {
+  const initial = seededFleet()
+  initial.policy.channelTiers = { codex: 'scarce' }
+  const host = mockHost({ storage: { mockFleetState: initial as unknown as import('orca/host').JsonValue } })
+  const worker = await mountWorker(main, { host })
+  await worker.request('fleet.updatePolicy', { recoveryCapacity: { 'codex/default': 2 } })
+  const { policy } = await worker.request('fleet.updatePolicy', {
+    recoveryCapacity: { 'antigravity/gemini': 1.25, 'codex/default': -2, bogus: 3 }
+  })
+  assert.deepEqual(policy.recoveryCapacity, { 'codex/default': 2, 'antigravity/gemini': 1.25 })
+  assert.equal(policy.channelTiers?.codex, 'scarce')
+  await worker.deactivate()
+})
+
+test('global auto guard survives unrelated changes and can be disabled without losing capacity settings', async () => {
+  const host = mockHost({ storage: { mockFleetState: seededFleet() as unknown as import('orca/host').JsonValue } })
+  const worker = await mountWorker(main, { host })
+  const enabled = await worker.request('fleet.updatePolicy', { globalAutoGuard: true })
+  assert.equal(enabled.policy.globalAutoGuard, true)
+  const updated = await worker.request('fleet.updatePolicy', { recoveryCapacity: { 'codex/default': 2 } })
+  assert.equal(updated.policy.globalAutoGuard, true)
+  const disabled = await worker.request('fleet.updatePolicy', { globalAutoGuard: false })
+  assert.equal(disabled.policy.globalAutoGuard, false)
+  assert.equal(disabled.policy.recoveryCapacity?.['codex/default'], 2)
+  await worker.deactivate()
+})

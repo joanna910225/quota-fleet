@@ -23,6 +23,8 @@ import {
   type OrcaNode,
   type PanelContext
 } from 'orca'
+import { recoveryPools, type RecoveryPolicy } from './protocol'
+import { recoveryPanel, setupRecovery } from './recovery-panel'
 import { computeChannelPace, formatPaceShort } from './pace'
 import type { CapacityTier, ChannelState, FleetPolicy, FleetState, ModelSpec, PaceMode, PoolPaceSummary, QuotaWindow } from './protocol'
 
@@ -258,7 +260,7 @@ async function handleClearTrip(providerId: string): Promise<void> {
   }
 }
 
-async function handlePolicyPatch(patch: {
+async function handlePolicyPatch(patch: RecoveryPolicy & {
   reserveFloorPercent?: number
   throttleWarnUsedPercent?: number
   nearResetMinutes?: number
@@ -325,6 +327,7 @@ async function removeCustom(id: string): Promise<void> {
 }
 
 export function setup(ctx: PanelContext): void {
+  setupRecovery(ctx)
   ctx.subscriptions.push(plugin.on('fleet.changed', (next) => set(fleet, next)))
   void plugin.request('fleet.get', undefined, { timeoutMs: 120_000 }).then(
     (initial) => set(fleet, initial),
@@ -405,6 +408,12 @@ function renderHarnessRow(
         </Text>
       ))}
 
+      {ch.windows.filter(w => w.runwayMinutes != null).map(w => (
+        <Text key={w.key} size="xs" tone={w.runwayMinutes! <= 15 ? 'warning' : undefined}>
+          {w.label} · 按近期用量预计约 {w.runwayMinutes} 分钟耗尽
+        </Text>
+      ))}
+
       {pageModels.length > 0 && activeModel ? (
         <>
           <Text size="xs" muted truncate>
@@ -432,6 +441,12 @@ function renderHarnessRow(
                 ]
               : null}
           </Text>
+          {activeModel.intelligence != null || activeModel.planIncluded !== undefined ? (
+            <Text size="xs" muted>
+              {`Intelligence ${activeModel.intelligence ?? '暂无评分'}${activeModel.planIncluded === undefined
+                ? '' : activeModel.planIncluded ? ' · 套餐内' : ' · 未确认套餐覆盖'}`}
+            </Text>
+          ) : null}
           <Text size="xs" muted truncate>
             {`efforts: ${(activeModel.efforts.length > 0 ? activeModel.efforts : ['default'])
               .map((e) => (e === activeModel.defaultEffort ? `${e}*` : e))
@@ -519,6 +534,8 @@ export default function QuotaFleetPanel() {
         </Box>
       ) : null}
 
+      {recoveryPanel(state.policy.globalAutoGuard === true)}
+
       {activeChannels.length === 0 ? (
         <EmptyState
           icon="plug"
@@ -542,6 +559,23 @@ export default function QuotaFleetPanel() {
 
       {settingsOpen ? (
         <Box padding="xs" border radius="sm" gap="sm">
+          <Switch label="全局默认自动守护" checked={state.policy.globalAutoGuard === true}
+            onChange={value => void handlePolicyPatch({ globalAutoGuard: value })} />
+          <Text size="xs" muted>自动保护本机各 Git 工作区正在执行和新开始的主聊天。保存本机摘要，额度中断时允许跨服务接管。关闭后保留手动守护。</Text>
+          <Separator />
+          <Text size="xs" weight="semibold">智能接管</Text>
+          <Text size="xs" muted>按套餐和实时余量筛选，再按 Intelligence × √可用量排序。取最紧张的额度窗口，接管前重新核对。缺分模型作为后备。</Text>
+          <Collapsible title="订阅相对容量">
+            <Stack gap="xs">
+              <Text size="xs" muted>以同类任务的可用量为基准。各池默认 1×，能完成两倍任务可设为 2×。仍受实时余量和保留线限制。</Text>
+              {Object.entries(recoveryPools).map(([key, name]) => (
+                <Slider key={key} label={name + ' · ' + (state.policy.recoveryCapacity?.[key] ?? 1) + '×'}
+                  min={0.25} max={4} step={0.25} value={state.policy.recoveryCapacity?.[key] ?? 1}
+                  onChange={n => void handlePolicyPatch({ recoveryCapacity: { [key]: n } })} />
+              ))}
+            </Stack>
+          </Collapsible>
+          <Separator />
           <Text size="xs" weight="semibold">
             Watermark Policy
           </Text>

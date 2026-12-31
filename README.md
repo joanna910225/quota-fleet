@@ -21,6 +21,48 @@ When orchestrating multi-agent workflows across **Codex (GPT)**, **Antigravity (
 
 ---
 
+## 主会话守护与接管（0.2.0）
+
+在 Orca 1.4.320 或更高版本打开本机 Git 工作区，按 **⌘⇧Y → 主会话守护**。需要 Python 3.9+ 和 POSIX 文件锁。监测在 Orca 插件的后台进程中运行，不消耗模型额度。接手的新聊天会使用所选服务的额度。
+
+### 全局默认自动守护
+
+在 **⌘⇧Y → ⚙ → 全局默认自动守护** 打开开关。默认关闭，开启后保存到个人设置，Orca 重启后继续生效。适用于本机 Git 工作区中 Codex、Antigravity 和 OpenCode 2 的主聊天。每个会话会独立保存进度，遇到明确的额度中断时允许在原工作区新开聊天，并由备用服务读取摘要。开启前请确认相关项目允许跨服务交接。
+
+- 每 10 秒检查一次，收到 Agent 状态事件时也会检查。已有对话正在执行或下次执行时会加入，新聊天开始执行后也会加入。只保护观察到执行中的任务，极短的请求可能在两次检查之间结束。
+- 打开 **主会话守护** 查看各会话、备用模型和状态。**本次停止守护** 会暂停该会话，直至检测到它已结束。关闭全局开关停止全局自动守护，不改变手动守护，不会停止已经启动的 Agent。
+- 手动守护优先。终端、远端和可识别的子任务不会自动加入。同一工作区有其他任务在运行或等待时，暂停交接。Orca 未提供 Antigravity 的具体模型时，自动守护避开两个 Antigravity 子池。手动守护可指定具体子池。
+- 任务元数据保存在本机守护目录的 `auto-*.json`。检查点和补记在停止守护后仍然保留。
+
+### 手动守护
+
+1. 选择**一个**主会话，点击 **守护**。Antigravity 请按实际模型选择 Gemini 或 Claude。切换工作区不会改变已选会话。要换任务，先停止守护。全局守护关闭且未选择手动守护时，仅监测额度，不采集聊天记录。
+2. 每 30 秒保存一次进度并推荐备用池。原会话已结束时，确认任务仍未完成，再点击 **交给备用 Agent**。接手方会在原工作区新开聊天，读取本机检查点，核对已有工作后继续。原聊天保留。终端会话仅支持检查点和可确认结束后的手动接管。
+3. 无人值守时，在聊天执行期间打开 **额度中断时自动接管**。默认关闭。开启后可以跨服务交接，接手服务可读取任务摘要和工作区。敏感任务请先在面板关闭不允许的通道。自动接管最多两次，跳过降速池、剩余不足、额度未知、冷却中以及本轮已经用过的池。惜用池只有出现富余或即将重置时才可自动接管。OpenCode 2 沿用默认配置。新请求、正常结束、等待用户确认或超过 24 小时会取消本轮自动接管。
+4. 只有系统最后一条错误明确指向配额、限流或余额不足，且 Orca 确认主会话已结束，才开始复核。下一次轮询复查相同错误，强制刷新额度并核对工作区，才会启动备用 Agent。聊天里提到 429、单纯额度归零、网络超时、上下文超限都不会触发。工作区存在其他运行中或等待确认的 Agent 时暂停接管。若启动回执不明确，请检查已有聊天，守护不会重发。
+
+### 智能接管
+
+所有受支持的主会话共用一套规则。Codex、Antigravity 的 Gemini 和 Claude/3P 两个独立池、OpenCode 2 都可以接手。守护面板会显示推荐模型、能力分、已知套餐和限制用量的窗口。自动接管启动前再查一次余量并重新排序。手动交接只会使用点选的目标。
+
+1. 先检查登录状态、可启动模型、套餐和配额。OpenCode 2 只能按当前默认模型启动，使用 GOAT 时还要在 [GOAT 官方清单](https://commandcode.ai/docs/plans/goat) 中确认覆盖。无法确认时跳过。其余通道按客户端返回的可用模型与额度判断。Antigravity 只提供分池余量，没有报告套餐名。
+2. 自动接管要求每个可见窗口都高于保留线加 10 个百分点，且没有窗口处于 `CONSERVE`。标为惜用的池还须有窗口处于 `PUSH`、`HAMMER` 或接近重置。已停用、冷却中、额度未知或本轮用过的池不参与。
+3. 同一池优先选择 [Command Code 目录](https://commandcode.ai/models) 中 Intelligence 分数最高的可启动模型。跨池比较 `Intelligence × √可用量`。每个窗口的可用量为 `(剩余百分比 − 保留线) × min(Pace, 2) × 相对容量`，取同一池中的最小值。Pace 包含重置时间，未知时按 1 计算。缺分模型排在有分模型之后，均缺分时按可用量排序。
+4. 各订阅没有统一的绝对剩余 Token 数，计算值只用于比较。**⌘⇧Y → ⚙ → 智能接管 → 订阅相对容量** 默认均为 1×，可按同类任务的实际可用量校准到 0.25–4×。例如某池通常能完成两倍同类任务，就设为 2×。容量倍率不会解除冷却或保留线。
+
+### 余量告警与进度记录
+
+默认每 3 分钟采样各窗口，也会在部分状态变化时更新。余量降至 50%、30%、20%、0% 时分级通知。前两项分别来自节流设置和保留线加 10 个百分点。最近 15 分钟内有至少 2 分钟的有效样本且用量增加时，按近期消耗速度估算耗尽时间。预计先重置的窗口不显示估算。预计不足 15 分钟会提前预警。低额度只提醒，不会打断运行中的任务或修改全局模型配置。
+
+检查点在 **`~/.local/state/quota-fleet/recovery/`**，`watch.json` 记录当前守护任务，`<id>.json` 保存进度。每次交接沿用 `previousCheckpoint` 串起前一份记录。Orca 每次最多返回 100 条记录，插件只保存有限的需求和回复摘录、工具名与状态、Git 文件列表及补记。完整命令输出、后台进程和测试结果可能缺失。可在受保护的聊天中用下面的方式补记，插件也会通过编排技能提示 Agent 在关键步骤补记。
+
+```sh
+python3 ~/.agents/skills/quota-aware-orchestrator/scripts/recovery.py is-watched
+printf '%s\n' '{"tests":"12 passed","running":"none","next":"verify UI"}' | python3 ~/.agents/skills/quota-aware-orchestrator/scripts/recovery.py note
+```
+
+插件退出时轮询暂停，重新激活后恢复。若原会话已关闭、状态不明或需要审批，自动接管会暂停。可在同一工作区手动打开聊天，请新 Agent 读取对应检查点。停止守护会保留本机记录，确认不再需要时可删除对应的 JSON 和 `.notes` 文件。检查点采用当前用户可读写的明文文件，常见凭据格式会被遮盖，仍可能包含敏感内容。
+
 ## Minimalist UI Preview
 
 **Status Bar Pill (`fleet-pill`)**:
@@ -203,7 +245,8 @@ python3 skill/scripts/probe-fleet.py --clear-trip opencode2 --quick --json
 
 ## Privacy & Configuration
 
-- **Zero secret harvesting**: Quota Fleet invokes official CLI surfaces (`orca account list`, `agy usage --json`, `opencode2 auth list`, `cmd` `/usage`) under your local user account and never reads, logs, or transmits API keys or tokens.
+- **Telemetry** uses official CLI surfaces (`orca account list`, `agy usage --json`, `opencode2 auth list`, `cmd` `/usage`) under your local user account. The separate session guard stores selected conversation excerpts locally and passes a checkpoint path to the replacement agent on handoff.
+- **Public model data** comes from two fixed Command Code pages for Intelligence ratings and GOAT eligibility. These requests contain no account, conversation, or workspace data. The probe refreshes the local cache daily or on forced model refresh. A failed refresh backs off for one hour and can reuse data for up to seven days.
 - **Out-of-repo state**:
   - User policy & custom CLI definitions: `~/.config/quota-fleet/user-policy.json`, `~/.config/quota-fleet/user-providers.json`
   - Live state & model caches: `~/.cache/quota-fleet/`
@@ -216,7 +259,7 @@ python3 skill/scripts/probe-fleet.py --clear-trip opencode2 --quick --json
 orca plugin validate . --json
 orca plugin check . --json
 orca plugin test .
-python3 -m unittest skill/scripts/test_probe_fleet.py
+python3 -m unittest discover -s skill/scripts
 npm exec --yes --package typescript -- tsc -p . --noEmit
 ```
 

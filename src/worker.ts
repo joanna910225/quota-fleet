@@ -4,6 +4,9 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
+import { recoveryPools } from './protocol'
+import { notify, startGuard } from './guard'
+import { sampleAlerts, type AlertHistory } from './alerts'
 import { computeChannelPace, formatPaceShort } from './pace'
 import type { CapacityTier, ChannelState, CustomCliInput, FleetPolicy, FleetState, StatusBarTone, TripEntry } from './protocol'
 
@@ -11,6 +14,8 @@ const STORAGE_STATE_KEY = 'fleetState'
 const STORAGE_MOCK_KEY = 'mockFleetState'
 const POLL_INTERVAL_MS = 180_000
 
+let policyRefresh: ReturnType<typeof setTimeout> | null = null
+let stopGuard: (() => void) | null = null
 let pollTimer: ReturnType<typeof setInterval> | null = null
 let eventDebounceTimer: ReturnType<typeof setTimeout> | null = null
 let inFlightProbe: Promise<FleetState> | null = null
@@ -462,6 +467,14 @@ async function refreshLiveFleet(orca: OrcaWorkerApi, forceModels = false, refres
       }
       const stdout = await runExecFile('python3', args, 90_000)
       const parsed = recomputeDerivedState(JSON.parse(stdout) as FleetState)
+      try {
+        const previous = await orca.storage.get('quotaSamples') as unknown as AlertHistory | null
+        const { notices, history } = sampleAlerts(parsed, previous || {})
+        await orca.storage.set('quotaSamples', history as unknown as import('orca/host').JsonValue)
+        if (notices.length) await notify(orca, notices.join('\n'))
+      } catch {
+        orca.log('Quota warning samples unavailable')
+      }
       return await saveAndBroadcast(orca, parsed, false)
     } catch (err) {
       orca.log(`probe-fleet failed: ${err instanceof Error ? err.message : String(err)}`)
@@ -503,6 +516,17 @@ export default function activate(orca: OrcaWorkerApi): void {
   const userConfigDir = join(homedir(), '.config', 'quota-fleet')
   const userPolicyFile = join(userConfigDir, 'user-policy.json')
   const userProvidersFile = join(userConfigDir, 'user-providers.json')
+
+  const guard = startGuard(orca, async (input) => {
+    const probe = await resolveProbeScript()
+    if (!probe) throw new Error('找不到守护脚本')
+    try {
+      return await runExecFile('python3', [join(dirname(probe), 'recovery.py'), JSON.stringify(input)], 115_000)
+    } catch {
+      throw new Error('守护执行超时或不可用，请核对原工作区，勿重复启动')
+    }
+  }, async () => (await readJsonFile<FleetPolicy | null>(userPolicyFile, null))?.globalAutoGuard === true)
+  stopGuard = guard
 
   orca.panels.handle('fleet.get', async (input) => {
     const forceModels = Boolean(input?.forceModels)
@@ -630,8 +654,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     enqueueMutation(async () => {
       const mocked = await orca.storage.get(STORAGE_MOCK_KEY)
       const current = await loadCurrentState(orca)
+      const capacity = Object.fromEntries(Object.entries(patch.recoveryCapacity || {}).filter(
+        ([key, value]) => Object.prototype.hasOwnProperty.call(recoveryPools, key) &&
+          typeof value === 'number' && value >= 0.25 && value <= 4
+      ))
+      const recoveryChanged = Object.keys(capacity).length > 0
       const updatedPolicy: FleetPolicy = {
         ...current.policy,
+        globalAutoGuard: typeof patch.globalAutoGuard === 'boolean'
+          ? patch.globalAutoGuard : current.policy.globalAutoGuard === true,
+        recoveryCapacity: { ...current.policy.recoveryCapacity, ...capacity },
         reserveFloorPercent:
           typeof patch.reserveFloorPercent === 'number'
             ? Math.max(5, Math.min(60, Math.round(patch.reserveFloorPercent)))
@@ -653,10 +685,26 @@ export default function activate(orca: OrcaWorkerApi): void {
 
       const diskPolicy = await readJsonFile<Record<string, unknown>>(userPolicyFile, { version: 1 })
       diskPolicy.version = 1
+      if (typeof patch.globalAutoGuard === 'boolean') {
+        if (patch.globalAutoGuard && diskPolicy.globalAutoGuard !== true) diskPolicy.globalGuardSince = Date.now()
+        diskPolicy.globalAutoGuard = patch.globalAutoGuard
+        if (!patch.globalAutoGuard) delete diskPolicy.globalGuardSince
+      }
+      if (Object.keys(capacity).length) {
+        diskPolicy.recoveryCapacity = { ...(diskPolicy.recoveryCapacity as Record<string, number>), ...capacity }
+      }
       diskPolicy.reserveFloorPercent = updatedPolicy.reserveFloorPercent
       diskPolicy.throttleWarnUsedPercent = updatedPolicy.throttleWarnUsedPercent
       diskPolicy.nearResetMinutes = updatedPolicy.nearResetMinutes
       await atomicWriteJsonFile(userPolicyFile, diskPolicy)
+      if (typeof patch.globalAutoGuard === 'boolean') guard.scheduleGlobal()
+      if (recoveryChanged || typeof patch.globalAutoGuard === 'boolean') {
+        if (policyRefresh) clearTimeout(policyRefresh)
+        policyRefresh = setTimeout(() => {
+          policyRefresh = null
+          void refreshLiveFleet(orca, false, true)
+        }, 800)
+      }
       const mergedPolicy: FleetPolicy = {
         ...updatedPolicy,
         trippedProviders: sanitizeTripped(
@@ -761,6 +809,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.events.on('agent.status.changed', (payload) => {
+    guard.scheduleGlobal()
     if (payload.state === 'done' || payload.state === 'waiting' || payload.state === 'blocked') {
       if (eventDebounceTimer) clearTimeout(eventDebounceTimer)
       eventDebounceTimer = setTimeout(() => {
@@ -787,6 +836,10 @@ export default function activate(orca: OrcaWorkerApi): void {
 }
 
 export function deactivate(): void {
+  if (policyRefresh) clearTimeout(policyRefresh)
+  policyRefresh = null
+  stopGuard?.()
+  stopGuard = null
   if (pollTimer) {
     clearInterval(pollTimer)
     pollTimer = null

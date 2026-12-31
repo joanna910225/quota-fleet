@@ -13,6 +13,37 @@ SPEC.loader.exec_module(probe)
 
 
 class ProbeFleetTests(unittest.TestCase):
+    def test_public_scores_use_headers_and_exact_models(self):
+        page = """<table><tr><th>Model↕</th><th>Intelligence<span>↕</span></th><th>Input</th></tr>
+            <tr><td><a href="/models/example-4-1">Example</a></td><td>42.5</td><td>12</td></tr>
+            <tr><td><a href="/models/example-free">Free</a></td><td>—</td><td>5</td></tr>
+            <tr><td><a href="/models/invalid">Bad</a></td><td>101</td><td>5</td></tr></table>"""
+        scores = probe.public_catalog_rows(page)
+        self.assertEqual(scores, {"example-4-1": 42.5, "example-free": None, "invalid": None})
+        self.assertEqual(probe.public_catalog_rows(page.replace("Intelligence", "Price")), {})
+        models = [dict(id="provider/Example-4.1"), dict(id="provider/example-4.1-fast"),
+                  dict(id="provider/example:free")]
+        channel = dict(source="orca", id="opencode2", planType="GOAT Plan · +$0.06", models=models)
+        probe.enrich_catalog([channel], {"scores": scores, "goat": ["example-4-1", "example-free"]})
+        self.assertEqual([m.get("intelligence") for m in models], [42.5, None, None])
+        self.assertEqual([m["planIncluded"] for m in models], [True, False, True])
+
+    def test_public_catalog_offline_cache_retries_and_expires(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(probe, "CACHE_DIR", pathlib.Path(tmp)), \
+                mock.patch.object(probe, "catalog_page", return_value={"example": 60}) as fetch, \
+                mock.patch.object(probe.time, "time", return_value=2_000_000) as clock:
+            data = probe.public_catalog()
+            self.assertEqual(data["goat"], ["example"])
+            self.assertEqual(probe.public_catalog(), data)
+            self.assertEqual(fetch.call_count, 2)
+            fetch.side_effect = OSError("offline")
+            clock.return_value += 86401
+            self.assertEqual(probe.public_catalog()["scores"], {"example": 60})
+            self.assertEqual(probe.public_catalog()["goat"], ["example"])
+            self.assertEqual(fetch.call_count, 3)
+            clock.return_value += 7 * 86400
+            self.assertEqual(probe.public_catalog(), {})
+
     def test_missing_telemetry_distinguishes_expected_vs_unmetered(self):
         wm_expected, rec_expected = probe.compute_watermark(
             True, True, [], {}, provider_id="codex", quota_expected=True
@@ -188,6 +219,18 @@ class ProbeFleetTests(unittest.TestCase):
                 cleared = json.loads(policy_path.read_text(encoding="utf-8"))
                 self.assertNotIn("opencode2", cleared["notes"])
 
+    def test_recovery_capacity_policy_is_strict_and_per_pool(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "policy.json"
+            with mock.patch.object(probe, "USER_POLICY_FILE", path):
+                path.write_text(json.dumps({"globalAutoGuard": "false"}))
+                self.assertFalse(probe.load_merged_policy()["globalAutoGuard"])
+                path.write_text(json.dumps({"globalAutoGuard": True, "recoveryCapacity": {
+                    "antigravity/gemini": 1.25, "codex/default": False, "opencode2/default": -1, "other": 1}}))
+                policy = probe.load_merged_policy()
+                self.assertTrue(policy["globalAutoGuard"])
+                self.assertEqual(policy["recoveryCapacity"], {"antigravity/gemini": 1.25})
+
     def test_sanitize_tiers_keeps_valid_tiers_only(self):
         cleaned = probe.sanitize_tiers(
             {"codex": "scarce", "antigravity": "abundant", "opencode2": "standard", "bad": "huge"}
@@ -293,6 +336,7 @@ class ProbeFleetTests(unittest.TestCase):
             "SWITCH_SUBPOOL",
             "EXCLUDE_CHANNEL",
             "THROTTLE_CONSERVE",
+            "CHECKPOINT_AND_WARN",
         }
         seen_ids = set()
         for case in cases:

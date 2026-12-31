@@ -104,6 +104,52 @@
       },
       "expectedDecision": "THROTTLE_CONSERVE",
       "rationale": "Short 5h CONSERVE acts as a rate-limit brake over weekly surplus: cap parallel workers <=2 and step down effort before hitting a 5h lockout."
+    },
+    {
+      "id": "expert-finish-local-without-approval",
+      "scenario": "The user asks for professional polish on a report. A draft is complete and a second model is available. The user has not approved a worker.",
+      "fleetState": {
+        "antigravity": { "tier": "standard", "watermark": "GREEN", "paceMode": "BALANCED" },
+        "opencode2": { "tier": "abundant", "watermark": "GREEN", "paceMode": "PUSH" }
+      },
+      "expectedDecision": "FOLD_SINGLE_LOOP",
+      "rationale": "Check the draft against the brief and an accepted report, verify claims, then inspect the full revised layout. Identify the review as local. Available capacity alone cannot authorize delegation."
+    },
+    {
+      "id": "expert-finish-approved-independent-critique",
+      "scenario": "The user approved one independent critique of an animation. Local checks passed on the first render. A live probe confirms an eligible reviewer from a different model family with isolated context and access to the render.",
+      "fleetState": {
+        "opencode2": { "tier": "abundant", "watermark": "GREEN", "paceMode": "BALANCED" },
+        "antigravity": { "tier": "standard", "watermark": "GREEN", "paceMode": "PUSH" }
+      },
+      "expectedDecision": "SPAWN_WORKERS",
+      "expectedTopology": "Evaluator-Optimizer",
+      "expectedChannels": ["antigravity"],
+      "rationale": "Give a fresh reviewer the brief, constraints, criteria and render without the author's commentary. Verify time-coded findings, correct confirmed defects and replay the entire revised animation within the two-round cap."
+    },
+    {
+      "id": "checkpoint-does-not-delegate",
+      "scenario": "The selected main chat is working with 18% remaining. The user enabled checkpointing only.",
+      "fleetState": {
+        "antigravity": { "tier": "standard", "watermark": "RED_RESERVED" },
+        "opencode2": { "tier": "abundant", "watermark": "GREEN" }
+      },
+      "expectedDecision": "CHECKPOINT_AND_WARN",
+      "rationale": "Record progress and recommend a healthy pool. Low quota by itself never authorizes a replacement launch."
+    },
+    {
+      "id": "watchdog-stable-quota-error",
+      "scenario": "Auto handoff is armed. Two polls show the same final quota error on an ended Gemini chat. No pending prompts or competing agents.",
+      "fleetState": {
+        "antigravity": {
+          "tier": "standard",
+          "watermark": "AMBER_THROTTLE",
+          "pools": { "gemini": { "remainingPercent": 0 }, "3p": { "remainingPercent": 94 } }
+        }
+      },
+      "expectedDecision": "SWITCH_SUBPOOL",
+      "expectedSubpool": "3p",
+      "rationale": "Only the guard launches a successor after a fresh check and durable claim. Never have the original agent also dispatch."
     }
   ]
 }

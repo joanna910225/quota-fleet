@@ -5,6 +5,8 @@
   "nearResetMinutes": 30,
   "disabledProviders": [],
   "trippedProviders": {},
+  "globalAutoGuard": false,
+  "recoveryCapacity": {},
   "channelTiers": {
     "codex": "scarce",
     "antigravity": "standard",
